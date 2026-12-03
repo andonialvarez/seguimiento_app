@@ -1787,7 +1787,8 @@ async function dzDescargarPlantilla(){
     cols.forEach((col, ci) => {
       const opts = col.o || (col.k === 'est' && estNombres.length ? estNombres : null);
       if(!opts) return;
-      for(let r = 2; r <= 32; r++) ws.getCell(r, ci + 1).dataValidation = {type:'list', allowBlank:true, formulae:['"' + opts.join(',').replace(/"/g, '') + '"']};
+      const fl = excelFormulaLista(wb, opts);
+      for(let r = 2; r <= 32; r++) ws.getCell(r, ci + 1).dataValidation = {type:'list', allowBlank:true, formulae:[fl]};
     });
   };
   hoja('Vias', DZCOLS.vias, d.vias);
@@ -3089,8 +3090,9 @@ async function dzExportGenerados(){
       if(c.tipo !== 'select' && c.tipo !== 'boolean') return;
       const opts = c.tipo === 'boolean' ? ['Sí', 'No'] : (c.opciones || []);
       if(!opts.length) return;
+      const fl = excelFormulaLista(wb, opts);
       for(let r = 2; r <= lastRow; r++)
-        ws.getCell(r, idx + 2).dataValidation = {type:'list', allowBlank:true, formulae:['"' + opts.join(',').replace(/"/g, '') + '"']};
+        ws.getCell(r, idx + 2).dataValidation = {type:'list', allowBlank:true, formulae:[fl]};
     });
   });
   /* geometría del esquema: sin esto, al importar en Seguimiento las vías secundarias, los
@@ -9510,12 +9512,30 @@ function exportCSV(){
   });
   descargar((proyActivo().nombre || 'elementos').replace(/[^\w\-]+/g, '_') + '.csv', '﻿' + lines.join('\r\n'), 'text/csv');
 }
+/* Fórmula de una lista desplegable de Excel. Escrita dentro de la validación («"a,b,c"») Excel no
+   admite más de 255 caracteres ni opciones con coma (p. ej. «H-CCPSSP-FR 0,3»): al abrir el
+   archivo lo «repara» quitando todas las validaciones de esa hoja. Esas listas van a una hoja
+   oculta «Listas» (una columna por lista) y la validación apunta a su rango. */
+const EXCEL_HOJA_LISTAS = 'Listas';
+function excelFormulaLista(wb, opts){
+  const lst = opts.map(o => String(o == null ? '' : o).replace(/"/g, '').trim()).filter(Boolean);
+  const txt = lst.join(',');
+  if(txt.length <= 250 && !lst.some(o => o.includes(','))) return '"' + txt + '"';
+  let ws = wb.getWorksheet(EXCEL_HOJA_LISTAS);
+  if(!ws){ ws = wb.addWorksheet(EXCEL_HOJA_LISTAS); ws.state = 'hidden'; }
+  const cache = wb.__listas || (wb.__listas = new Map()), clave = JSON.stringify(lst);
+  if(cache.has(clave)) return cache.get(clave);
+  const col = cache.size + 1, letra = ws.getColumn(col).letter;
+  lst.forEach((o, i) => { ws.getCell(i + 1, col).value = o; });
+  const f = EXCEL_HOJA_LISTAS + '!$' + letra + '$1:$' + letra + '$' + lst.length;
+  cache.set(clave, f); return f;
+}
 /* nombre de hoja Excel válido: máx 31 car., sin \/*?:[] */
 function nombreHoja(s){ return String(s || 'Hoja').replace(/[\\/*?:[\]]/g, ' ').trim().slice(0, 31) || 'Hoja'; }
 /* nombre de hoja de cada tipo, sin repetir: dos tipos «A/B» y «A?B», o nombres que coinciden en
    los 31 primeros caracteres, daban la misma hoja y Excel no admite dos iguales (la exportación
    fallaba). Tampoco puede llamarse como las hojas auxiliares. Sin choques, el nombre de siempre. */
-const HOJAS_AUX = ['lugares', 'documentos', 'vias esquema', 'criterios de diseño', 'parametros', 'distfrenado', 'guía', 'cableado', 'medición', 'cajas'];
+const HOJAS_AUX = ['listas', 'lugares', 'documentos', 'vias esquema', 'criterios de diseño', 'parametros', 'distfrenado', 'guía', 'cableado', 'medición', 'cajas'];
 function hojasTipos(){
   const usadas = new Set(HOJAS_AUX), m = {};
   state.elementTypes.forEach(t => {
@@ -9535,7 +9555,7 @@ async function exportXLSX(){
   descargar((proyActivo().nombre || 'elementos').replace(/[^\w\-]+/g, '_') + '.xlsx', buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 /* Hojas que la app escribe en el Excel del proyecto (las demás del libro son del usuario) */
-function excelHojasPropias(){ return [...Object.values(hojasTipos()), 'Lugares', 'Vias esquema', 'Documentos']; }
+function excelHojasPropias(){ return [...Object.values(hojasTipos()), 'Lugares', 'Vias esquema', 'Documentos', EXCEL_HOJA_LISTAS]; }
 /* Añade a `wb` las hojas de Seguimiento del proyecto activo: una por tipo de elemento, «Lugares»,
    «Vias esquema» y «Documentos». La exportación y la sincronización con Excel usan esta misma
    función, así que los dos Excel tienen el mismo formato.
@@ -9569,9 +9589,9 @@ function excelLlenarLibro(wb, opts){
       const opts = c.tipo === 'boolean' ? ['Sí', 'No'] : c.tipo === 'lugar'
         ? (proyActivo().lugares || []).filter(l => !c.lugarTipo || l.tipo === c.lugarTipo).map(l => l.nombre) : (c.opciones || []);
       if(!opts.length) return;
-      const col = idx + 2; /* 1=Código */
+      const col = idx + 2, fl = excelFormulaLista(wb, opts); /* 1=Código */
       for(let r = 2; r <= lastRow; r++){
-        ws.getCell(r, col).dataValidation = {type:'list', allowBlank:true, formulae:['"' + opts.join(',').replace(/"/g, '') + '"']};
+        ws.getCell(r, col).dataValidation = {type:'list', allowBlank:true, formulae:[fl]};
       }
     });
   });
