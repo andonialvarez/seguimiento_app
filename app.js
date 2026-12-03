@@ -9943,6 +9943,8 @@ const EXCEL_FORMATO = 'raildesign-excel-2';
 const EXCEL_POLL_MS = 5000;
 /* abierta como archivo (file://): el navegador no deja pedir permiso de escritura sobre el Excel */
 const excelPaginaLocal = () => location.protocol === 'file:';
+/* Opera trae el selector de archivos, pero niega siempre el permiso de escritura sin preguntar */
+const excelNavegadorSinPermiso = () => /\bOPR\/|Opera/.test(navigator.userAgent || '');
 const EXCEL_URL_WEB = 'https://andonialvarez.github.io/seguimiento_app/';
 const excelSoportado = () => typeof window.showOpenFilePicker === 'function' && typeof window.showSaveFilePicker === 'function';
 /* --- almacén del vínculo (IndexedDB, por dispositivo) --- */
@@ -10332,7 +10334,7 @@ async function excelTick(){
   } catch(e){ /* el siguiente sondeo lo vuelve a intentar */ }
 }
 function excelArrancar(){
-  if(excelTimer || !excelSoportado() || excelPaginaLocal()) return;
+  if(excelTimer || !excelSoportado() || excelPaginaLocal() || excelNavegadorSinPermiso()) return;
   excelTimer = setInterval(excelTick, EXCEL_POLL_MS);
   /* al volver de Excel a la pestaña, sin esperar al siguiente sondeo */
   window.addEventListener('focus', () => setTimeout(excelTick, 300));
@@ -10347,6 +10349,11 @@ async function excelConfig(){
   if(excelPaginaLocal()){
     body.appendChild(el('p', {style:'margin-top:0'}, 'La app está abierta como archivo del ordenador (' + location.href.slice(0, 60) + '…). Así Chrome y Edge no dejan dar permiso de escritura a un Excel, y la sincronización no puede funcionar.'));
     body.appendChild(el('p', null, 'Ábrela desde la web: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Con la sincronización de GitHub tiene los mismos datos. El vínculo con el Excel se hace una vez allí.'));
+    openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar(); return;
+  }
+  if(excelNavegadorSinPermiso()){
+    body.appendChild(el('p', {style:'margin-top:0'}, 'Opera no deja dar permiso de escritura a un Excel (dice que no sin preguntar), así que la sincronización no puede funcionar aquí.'));
+    body.appendChild(el('p', null, 'Usa Edge o Chrome en el PC: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Pon allí el token de GitHub y vincula el Excel una vez. En Opera puedes seguir trabajando como siempre: los cambios llegan al Excel a través de GitHub cuando la app esté abierta en Edge o Chrome.'));
     openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar(); return;
   }
   if(!excelSoportado()){
