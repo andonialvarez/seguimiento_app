@@ -1268,7 +1268,8 @@ function renderTopRight(){
     const tip = excelEstado.estado === 'ok' ? 'Sincronizado con el Excel' + (excelEstado.ultima ? ' a las ' + new Date(excelEstado.ultima).toLocaleTimeString('es-ES') : '') + (excelEstado.msg ? '. ' + excelEstado.msg : '') : (excelEstado.msg || 'Sincronización con Excel');
     tr.appendChild(el('button', {class:'ghpill ' + m[0], title:tip + ' — pulsa para abrir',
       onclick:() => { const pid = state.proyectoActivo;
-        if(excelEstado.estado === 'permiso' || excelEstado.estado === 'conflicto'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); } else excelConfig(); }},
+        if(excelEstado.estado === 'permiso') excelReconectar(pid);
+        else if(excelEstado.estado === 'conflicto'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); } else excelConfig(); }},
       el('span', {class:'d'}), el('span', null, m[1])));
   }
   tr.appendChild(el('button', {class:'iconbtn', title:'Deshacer', ...(undoStack.length ? {} : {disabled:'disabled'}), onclick:deshacer}, '↶'));
@@ -9953,7 +9954,29 @@ function excelDb(){
 }
 async function excelVinculo(pid){
   const db = await excelDb();
-  return new Promise((res, rej) => { const rq = db.transaction('vinculos').objectStore('vinculos').get(pid); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+  const v = await new Promise((res, rej) => { const rq = db.transaction('vinculos').objectStore('vinculos').get(pid); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+  if(v && v.handle) excelHandles[pid] = v.handle; else delete excelHandles[pid];
+  return v;
+}
+/* Pulsar «Excel · reconectar»: el navegador solo enseña la pregunta de permiso si se pide en el
+   mismo clic. Si no la enseña o se dice que no (Chrome la bloquea sola tras varias veces cerrada),
+   se ofrece elegir el archivo otra vez, que da el permiso y conserva la sincronización. */
+function excelReconectar(pid){
+  const h = /** @type {any} */ (excelHandles[pid]);
+  const fallo = () => {
+    const pr = state.proyectos.find(p => p.id === pid); if(!pr) return;
+    openModal('Permiso para el Excel',
+      el('div', null,
+        el('p', {style:'margin-top:0'}, 'El navegador no ha dado permiso para escribir en «' + (h ? h.name : 'el Excel') + '».'),
+        el('p', {class:'hint'}, 'Elige el mismo archivo otra vez y se reconecta sin perder nada. Para que no lo pregunte en cada visita, cuando salga la pregunta de permiso elige «Permitir en cada visita».'),
+        el('button', {type:'button', class:'btn red', onclick:() => excelVincular(pr, false)}, 'Elegir el archivo otra vez…')),
+      null, null, 'Cerrar');
+  };
+  if(!h || !h.requestPermission){ excelConfig(); return; }
+  h.requestPermission({mode:'readwrite'}).then(p => {
+    if(p === 'granted'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); }
+    else fallo();
+  }).catch(fallo);
 }
 async function excelGuardarVinculo(pid, v){
   const db = await excelDb();
@@ -9981,6 +10004,8 @@ const EXCEL_ARCH = {
 /* estado que se pinta en la cabecera (solo el proyecto activo) */
 let excelEstado = {pid:null, estado:'off', msg:'', ultima:0};
 let excelBusy = false, excelPausa = {}, excelTimer = null;
+/* handles ya leídos de IndexedDB: el permiso hay que pedirlo en el mismo clic, sin esperas antes */
+const excelHandles = {};
 function excelSetEstado(pid, estado, msg){
   excelEstado = {pid, estado, msg:msg || '', ultima:estado === 'ok' ? Date.now() : excelEstado.ultima};
   const tr = document.getElementById('topright'); if(tr) renderTopRight();
@@ -10344,17 +10369,43 @@ async function excelConfig(){
   }
   openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar');
 }
+function excelPermisoConBoton(h){
+  return new Promise(resolve => {
+    let hecho = false;
+    const hh = /** @type {any} */ (h);
+    openModal('Permiso para el Excel',
+      el('div', null,
+        el('p', {style:'margin-top:0'}, 'Falta un paso: dar permiso para que la app escriba en «' + h.name + '».'),
+        el('p', {class:'hint'}, 'Pulsa el botón y acepta la pregunta del navegador. Si te da a elegir, marca «Permitir en cada visita» para que no vuelva a preguntar.'),
+        el('button', {type:'button', class:'btn red', onclick:() => {
+          hh.requestPermission({mode:'readwrite'}).then(p => { hecho = true; closeModal(); resolve(p); }).catch(() => { hecho = true; closeModal(); resolve('denied'); });
+        }}, 'Dar permiso')),
+      null, null, 'Cancelar');
+    alCerrarModal = () => { if(!hecho) resolve('denied'); };
+  });
+}
 async function excelVincular(pr, nuevo){
   if(soloLectura()) return;
   if(typeof ExcelJS === 'undefined'){ alert('No se pudo cargar la librería de Excel (sin conexión).'); return; }
   let h;
   try{ h = nuevo ? await EXCEL_ARCH.elegirNuevo((pr.nombre || 'proyecto').replace(/[^\w\-]+/g, '_') + '.xlsx') : await EXCEL_ARCH.elegirExistente(); }
   catch(e){ if(e && e.name === 'AbortError') return; alert('No se pudo abrir el archivo: ' + (e.message || e)); return; }
-  if(await EXCEL_ARCH.permiso(h, true) !== 'granted'){ alert('Sin permiso de escritura en el archivo no se puede sincronizar.'); return; }
+  /* al abrir un archivo el navegador da solo permiso de lectura; el de escritura se pide aparte y,
+     si ya no queda el clic de antes, con un botón (sin clic el navegador no enseña la pregunta) */
+  let perm = await EXCEL_ARCH.permiso(h, true).catch(() => 'prompt');
+  if(perm !== 'granted') perm = await excelPermisoConBoton(h);
+  if(perm !== 'granted'){ alert('Sin permiso de escritura en el archivo no se puede sincronizar.'); return; }
   closeModal();
   state.proyectoActivo = pr.id;
+  /* el mismo archivo otra vez (p. ej. para recuperar el permiso): se cambia el handle y se conserva la base */
+  const previo = await excelVinculo(pr.id).catch(() => null);
+  if(!nuevo && previo && previo.handle && await /** @type {any} */ (h).isSameEntry(previo.handle).catch(() => false)){
+    previo.handle = h; await excelGuardarVinculo(pr.id, previo); excelHandles[pr.id] = h; delete excelPausa[pr.id];
+    await excelSincronizar(pr.id, {interactivo:true}); render(); return;
+  }
   const fin = async base => {
     await excelGuardarVinculo(pr.id, {handle:h, base, firma:'', huella:'', pendiente:false, ultima:0});
+    excelHandles[pr.id] = h;
     pr.excelSync = {archivo:EXCEL_ARCH.nombre(h)}; delete excelPausa[pr.id]; save();
     await excelSincronizar(pr.id, {interactivo:true, forzar:true, nuevo});
     render();
