@@ -9938,6 +9938,8 @@ function descargar(nombre, contenido, mime){
    se guarda en IndexedDB de este navegador; en el proyecto solo queda el nombre del archivo, para
    que los demás dispositivos sepan que está vinculado. */
 const EXCEL_COL_ID = 'ID';
+/* versión del formato escrito (va en las propiedades del libro): si cambia, el Excel se reescribe */
+const EXCEL_FORMATO = 'raildesign-excel-2';
 const EXCEL_POLL_MS = 5000;
 /* abierta como archivo (file://): el navegador no deja pedir permiso de escritura sobre el Excel */
 const excelPaginaLocal = () => location.protocol === 'file:';
@@ -10250,7 +10252,7 @@ async function excelSincronizar(pid, opts){
     catch(e){ excelSetEstado(pid, 'falta', 'No se puede leer «' + EXCEL_ARCH.nombre(v.handle) + '»: ' + (e.message || e.name) + '. ¿Se ha movido o renombrado? Si está en OneDrive, márcalo como «Mantener siempre en este dispositivo».'); return; }
     const wb = new ExcelJS.Workbook();
     if(leido.buf.byteLength){ try{ await wb.xlsx.load(leido.buf); }catch(e){ excelSetEstado(pid, 'error', 'El archivo no se puede leer como Excel (' + e.message + '). Si se estaba guardando, se reintenta solo.'); return; } }
-    const lect = excelSyncLeer(wb), geo = excelLeerGeometria(wb), baseLeida = excelBaseDe(wb);
+    const lect = excelSyncLeer(wb), geo = excelLeerGeometria(wb), baseLeida = excelBaseDe(wb), formatoLeido = wb.keywords || '';
     const plan = excelPlan(pid, lect, v.base);
     let res = null;
     const hayExcel = plan.cambios.size || plan.altas.length || plan.bajas.length || plan.conflictos.length;
@@ -10282,10 +10284,12 @@ async function excelSincronizar(pid, opts){
     wb.worksheets.filter(ws => propias.has(ws.name)).forEach(ws => wb.removeWorksheet(ws.id));
     try{ excelLlenarLibro(wb, {conId:true, orden}); } finally { state.proyectoActivo = prevAct; }
     if(!wb.creator) wb.creator = 'Raildesign';
+    wb.keywords = EXCEL_FORMATO;
     const buf = await wb.xlsx.writeBuffer();
     const nuevo = new ExcelJS.Workbook(); await nuevo.xlsx.load(buf);
     const baseNueva = excelBaseDe(nuevo);
-    const iguales = !!leido.buf.byteLength && JSON.stringify(baseLeida) === JSON.stringify(baseNueva) && !lect.filas.some(f => !f.id);
+    /* un Excel escrito con un formato anterior (p. ej. desplegables que Excel «reparaba») se reescribe aunque los datos coincidan */
+    const iguales = !!leido.buf.byteLength && formatoLeido === EXCEL_FORMATO && JSON.stringify(baseLeida) === JSON.stringify(baseNueva) && !lect.filas.some(f => !f.id);
     const guardarBase = async () => { v.base = Object.assign(baseNueva, {altasPend:{}}); v.huella = excelHuellaApp(pid); v.pendiente = false; v.firma = await EXCEL_ARCH.firma(v.handle); v.ultima = Date.now(); await excelGuardarVinculo(pid, v); };
     if(iguales && !opts.forzar){ await guardarBase(); excelSetEstado(pid, 'ok', excelResumen(res)); if(res) render(); return; }
     /* justo antes de escribir: si el Excel se ha guardado mientras tanto, no se pisa (se vuelve a leer en la siguiente vuelta) */
@@ -10363,7 +10367,7 @@ async function excelConfig(){
     body.appendChild(el('div', {class:'field'}, el('span', {class:'flab'}, 'Excel vinculado en este equipo'), el('div', null, el('b', null, EXCEL_ARCH.nombre(v.handle)))));
     body.appendChild(el('p', {class:'hint'}, 'Última sincronización: ' + (v.ultima ? new Date(v.ultima).toLocaleString('es-ES') : 'todavía no') + (est.msg ? ' · ' + est.msg : '')));
     body.appendChild(el('div', {class:'chips'},
-      btn('Sincronizar ahora', async () => { closeModal(); delete excelPausa[pr.id]; await excelSincronizar(pr.id, {interactivo:true}); }, 'red'),
+      btn('Sincronizar ahora', async () => { closeModal(); delete excelPausa[pr.id]; await excelSincronizar(pr.id, {interactivo:true, forzar:true}); }, 'red'),
       btn('Cambiar de archivo…', () => excelVincular(pr, false)),
       btn('Desvincular', async () => {
         if(!confirm('¿Dejar de sincronizar «' + pr.nombre + '» con «' + EXCEL_ARCH.nombre(v.handle) + '»? El Excel y los datos de la app no se borran.')) return;
