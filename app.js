@@ -1268,7 +1268,8 @@ function renderTopRight(){
     const tip = excelEstado.estado === 'ok' ? 'Sincronizado con el Excel' + (excelEstado.ultima ? ' a las ' + new Date(excelEstado.ultima).toLocaleTimeString('es-ES') : '') + (excelEstado.msg ? '. ' + excelEstado.msg : '') : (excelEstado.msg || 'Sincronización con Excel');
     tr.appendChild(el('button', {class:'ghpill ' + m[0], title:tip + ' — pulsa para abrir',
       onclick:() => { const pid = state.proyectoActivo;
-        if(excelEstado.estado === 'permiso' || excelEstado.estado === 'conflicto'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); } else excelConfig(); }},
+        if(excelEstado.estado === 'permiso') excelReconectar(pid);
+        else if(excelEstado.estado === 'conflicto'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); } else excelConfig(); }},
       el('span', {class:'d'}), el('span', null, m[1])));
   }
   tr.appendChild(el('button', {class:'iconbtn', title:'Deshacer', ...(undoStack.length ? {} : {disabled:'disabled'}), onclick:deshacer}, '↶'));
@@ -1787,7 +1788,8 @@ async function dzDescargarPlantilla(){
     cols.forEach((col, ci) => {
       const opts = col.o || (col.k === 'est' && estNombres.length ? estNombres : null);
       if(!opts) return;
-      for(let r = 2; r <= 32; r++) ws.getCell(r, ci + 1).dataValidation = {type:'list', allowBlank:true, formulae:['"' + opts.join(',').replace(/"/g, '') + '"']};
+      const fl = excelFormulaLista(wb, opts);
+      for(let r = 2; r <= 32; r++) ws.getCell(r, ci + 1).dataValidation = {type:'list', allowBlank:true, formulae:[fl]};
     });
   };
   hoja('Vias', DZCOLS.vias, d.vias);
@@ -3089,8 +3091,9 @@ async function dzExportGenerados(){
       if(c.tipo !== 'select' && c.tipo !== 'boolean') return;
       const opts = c.tipo === 'boolean' ? ['Sí', 'No'] : (c.opciones || []);
       if(!opts.length) return;
+      const fl = excelFormulaLista(wb, opts);
       for(let r = 2; r <= lastRow; r++)
-        ws.getCell(r, idx + 2).dataValidation = {type:'list', allowBlank:true, formulae:['"' + opts.join(',').replace(/"/g, '') + '"']};
+        ws.getCell(r, idx + 2).dataValidation = {type:'list', allowBlank:true, formulae:[fl]};
     });
   });
   /* geometría del esquema: sin esto, al importar en Seguimiento las vías secundarias, los
@@ -9510,12 +9513,30 @@ function exportCSV(){
   });
   descargar((proyActivo().nombre || 'elementos').replace(/[^\w\-]+/g, '_') + '.csv', '﻿' + lines.join('\r\n'), 'text/csv');
 }
+/* Fórmula de una lista desplegable de Excel. Escrita dentro de la validación («"a,b,c"») Excel no
+   admite más de 255 caracteres ni opciones con coma (p. ej. «H-CCPSSP-FR 0,3»): al abrir el
+   archivo lo «repara» quitando todas las validaciones de esa hoja. Esas listas van a una hoja
+   oculta «Listas» (una columna por lista) y la validación apunta a su rango. */
+const EXCEL_HOJA_LISTAS = 'Listas';
+function excelFormulaLista(wb, opts){
+  const lst = opts.map(o => String(o == null ? '' : o).replace(/"/g, '').trim()).filter(Boolean);
+  const txt = lst.join(',');
+  if(txt.length <= 250 && !lst.some(o => o.includes(','))) return '"' + txt + '"';
+  let ws = wb.getWorksheet(EXCEL_HOJA_LISTAS);
+  if(!ws){ ws = wb.addWorksheet(EXCEL_HOJA_LISTAS); ws.state = 'hidden'; }
+  const cache = wb.__listas || (wb.__listas = new Map()), clave = JSON.stringify(lst);
+  if(cache.has(clave)) return cache.get(clave);
+  const col = cache.size + 1, letra = ws.getColumn(col).letter;
+  lst.forEach((o, i) => { ws.getCell(i + 1, col).value = o; });
+  const f = EXCEL_HOJA_LISTAS + '!$' + letra + '$1:$' + letra + '$' + lst.length;
+  cache.set(clave, f); return f;
+}
 /* nombre de hoja Excel válido: máx 31 car., sin \/*?:[] */
 function nombreHoja(s){ return String(s || 'Hoja').replace(/[\\/*?:[\]]/g, ' ').trim().slice(0, 31) || 'Hoja'; }
 /* nombre de hoja de cada tipo, sin repetir: dos tipos «A/B» y «A?B», o nombres que coinciden en
    los 31 primeros caracteres, daban la misma hoja y Excel no admite dos iguales (la exportación
    fallaba). Tampoco puede llamarse como las hojas auxiliares. Sin choques, el nombre de siempre. */
-const HOJAS_AUX = ['lugares', 'documentos', 'vias esquema', 'criterios de diseño', 'parametros', 'distfrenado', 'guía', 'cableado', 'medición', 'cajas'];
+const HOJAS_AUX = ['listas', 'lugares', 'documentos', 'vias esquema', 'criterios de diseño', 'parametros', 'distfrenado', 'guía', 'cableado', 'medición', 'cajas'];
 function hojasTipos(){
   const usadas = new Set(HOJAS_AUX), m = {};
   state.elementTypes.forEach(t => {
@@ -9535,7 +9556,7 @@ async function exportXLSX(){
   descargar((proyActivo().nombre || 'elementos').replace(/[^\w\-]+/g, '_') + '.xlsx', buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 /* Hojas que la app escribe en el Excel del proyecto (las demás del libro son del usuario) */
-function excelHojasPropias(){ return [...Object.values(hojasTipos()), 'Lugares', 'Vias esquema', 'Documentos']; }
+function excelHojasPropias(){ return [...Object.values(hojasTipos()), 'Lugares', 'Vias esquema', 'Documentos', EXCEL_HOJA_LISTAS]; }
 /* Añade a `wb` las hojas de Seguimiento del proyecto activo: una por tipo de elemento, «Lugares»,
    «Vias esquema» y «Documentos». La exportación y la sincronización con Excel usan esta misma
    función, así que los dos Excel tienen el mismo formato.
@@ -9569,9 +9590,9 @@ function excelLlenarLibro(wb, opts){
       const opts = c.tipo === 'boolean' ? ['Sí', 'No'] : c.tipo === 'lugar'
         ? (proyActivo().lugares || []).filter(l => !c.lugarTipo || l.tipo === c.lugarTipo).map(l => l.nombre) : (c.opciones || []);
       if(!opts.length) return;
-      const col = idx + 2; /* 1=Código */
+      const col = idx + 2, fl = excelFormulaLista(wb, opts); /* 1=Código */
       for(let r = 2; r <= lastRow; r++){
-        ws.getCell(r, col).dataValidation = {type:'list', allowBlank:true, formulae:['"' + opts.join(',').replace(/"/g, '') + '"']};
+        ws.getCell(r, col).dataValidation = {type:'list', allowBlank:true, formulae:[fl]};
       }
     });
   });
@@ -9933,7 +9954,29 @@ function excelDb(){
 }
 async function excelVinculo(pid){
   const db = await excelDb();
-  return new Promise((res, rej) => { const rq = db.transaction('vinculos').objectStore('vinculos').get(pid); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+  const v = await new Promise((res, rej) => { const rq = db.transaction('vinculos').objectStore('vinculos').get(pid); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+  if(v && v.handle) excelHandles[pid] = v.handle; else delete excelHandles[pid];
+  return v;
+}
+/* Pulsar «Excel · reconectar»: el navegador solo enseña la pregunta de permiso si se pide en el
+   mismo clic. Si no la enseña o se dice que no (Chrome la bloquea sola tras varias veces cerrada),
+   se ofrece elegir el archivo otra vez, que da el permiso y conserva la sincronización. */
+function excelReconectar(pid){
+  const h = /** @type {any} */ (excelHandles[pid]);
+  const fallo = () => {
+    const pr = state.proyectos.find(p => p.id === pid); if(!pr) return;
+    openModal('Permiso para el Excel',
+      el('div', null,
+        el('p', {style:'margin-top:0'}, 'El navegador no ha dado permiso para escribir en «' + (h ? h.name : 'el Excel') + '».'),
+        el('p', {class:'hint'}, 'Elige el mismo archivo otra vez y se reconecta sin perder nada. Para que no lo pregunte en cada visita, cuando salga la pregunta de permiso elige «Permitir en cada visita».'),
+        el('button', {type:'button', class:'btn red', onclick:() => excelVincular(pr, false)}, 'Elegir el archivo otra vez…')),
+      null, null, 'Cerrar');
+  };
+  if(!h || !h.requestPermission){ excelConfig(); return; }
+  h.requestPermission({mode:'readwrite'}).then(p => {
+    if(p === 'granted'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); }
+    else fallo();
+  }).catch(fallo);
 }
 async function excelGuardarVinculo(pid, v){
   const db = await excelDb();
@@ -9961,6 +10004,8 @@ const EXCEL_ARCH = {
 /* estado que se pinta en la cabecera (solo el proyecto activo) */
 let excelEstado = {pid:null, estado:'off', msg:'', ultima:0};
 let excelBusy = false, excelPausa = {}, excelTimer = null;
+/* handles ya leídos de IndexedDB: el permiso hay que pedirlo en el mismo clic, sin esperas antes */
+const excelHandles = {};
 function excelSetEstado(pid, estado, msg){
   excelEstado = {pid, estado, msg:msg || '', ultima:estado === 'ok' ? Date.now() : excelEstado.ultima};
   const tr = document.getElementById('topright'); if(tr) renderTopRight();
@@ -10324,17 +10369,43 @@ async function excelConfig(){
   }
   openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar');
 }
+function excelPermisoConBoton(h){
+  return new Promise(resolve => {
+    let hecho = false;
+    const hh = /** @type {any} */ (h);
+    openModal('Permiso para el Excel',
+      el('div', null,
+        el('p', {style:'margin-top:0'}, 'Falta un paso: dar permiso para que la app escriba en «' + h.name + '».'),
+        el('p', {class:'hint'}, 'Pulsa el botón y acepta la pregunta del navegador. Si te da a elegir, marca «Permitir en cada visita» para que no vuelva a preguntar.'),
+        el('button', {type:'button', class:'btn red', onclick:() => {
+          hh.requestPermission({mode:'readwrite'}).then(p => { hecho = true; closeModal(); resolve(p); }).catch(() => { hecho = true; closeModal(); resolve('denied'); });
+        }}, 'Dar permiso')),
+      null, null, 'Cancelar');
+    alCerrarModal = () => { if(!hecho) resolve('denied'); };
+  });
+}
 async function excelVincular(pr, nuevo){
   if(soloLectura()) return;
   if(typeof ExcelJS === 'undefined'){ alert('No se pudo cargar la librería de Excel (sin conexión).'); return; }
   let h;
   try{ h = nuevo ? await EXCEL_ARCH.elegirNuevo((pr.nombre || 'proyecto').replace(/[^\w\-]+/g, '_') + '.xlsx') : await EXCEL_ARCH.elegirExistente(); }
   catch(e){ if(e && e.name === 'AbortError') return; alert('No se pudo abrir el archivo: ' + (e.message || e)); return; }
-  if(await EXCEL_ARCH.permiso(h, true) !== 'granted'){ alert('Sin permiso de escritura en el archivo no se puede sincronizar.'); return; }
+  /* al abrir un archivo el navegador da solo permiso de lectura; el de escritura se pide aparte y,
+     si ya no queda el clic de antes, con un botón (sin clic el navegador no enseña la pregunta) */
+  let perm = await EXCEL_ARCH.permiso(h, true).catch(() => 'prompt');
+  if(perm !== 'granted') perm = await excelPermisoConBoton(h);
+  if(perm !== 'granted'){ alert('Sin permiso de escritura en el archivo no se puede sincronizar.'); return; }
   closeModal();
   state.proyectoActivo = pr.id;
+  /* el mismo archivo otra vez (p. ej. para recuperar el permiso): se cambia el handle y se conserva la base */
+  const previo = await excelVinculo(pr.id).catch(() => null);
+  if(!nuevo && previo && previo.handle && await /** @type {any} */ (h).isSameEntry(previo.handle).catch(() => false)){
+    previo.handle = h; await excelGuardarVinculo(pr.id, previo); excelHandles[pr.id] = h; delete excelPausa[pr.id];
+    await excelSincronizar(pr.id, {interactivo:true}); render(); return;
+  }
   const fin = async base => {
     await excelGuardarVinculo(pr.id, {handle:h, base, firma:'', huella:'', pendiente:false, ultima:0});
+    excelHandles[pr.id] = h;
     pr.excelSync = {archivo:EXCEL_ARCH.nombre(h)}; delete excelPausa[pr.id]; save();
     await excelSincronizar(pr.id, {interactivo:true, forzar:true, nuevo});
     render();
