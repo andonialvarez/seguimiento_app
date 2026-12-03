@@ -1261,6 +1261,16 @@ function renderTopRight(){
       el('span', {class:'d'}), el('span', null, m[1])));
     tr.appendChild(el('button', {class:'iconbtn', title:'Sincronizar ahora', onclick:syncAhora}, '⟳'));
   }
+  /* Excel del proyecto activo (solo si está vinculado, aquí o en otro equipo) */
+  if(typeof excelEstado !== 'undefined' && excelEstado.pid === state.proyectoActivo && excelEstado.estado !== 'off'){
+    const m = {ok:['ok', 'Excel'], busy:['blu', 'Excel…'], pendiente:['amb', 'Excel · pendiente'], permiso:['amb', 'Excel · reconectar'],
+      conflicto:['red', 'Excel · revisar'], falta:['red', 'Excel · no está'], error:['red', 'Excel · error'], fuera:['gray', 'Excel · otro equipo']}[excelEstado.estado] || ['gray', 'Excel'];
+    const tip = excelEstado.estado === 'ok' ? 'Sincronizado con el Excel' + (excelEstado.ultima ? ' a las ' + new Date(excelEstado.ultima).toLocaleTimeString('es-ES') : '') + (excelEstado.msg ? '. ' + excelEstado.msg : '') : (excelEstado.msg || 'Sincronización con Excel');
+    tr.appendChild(el('button', {class:'ghpill ' + m[0], title:tip + ' — pulsa para abrir',
+      onclick:() => { const pid = state.proyectoActivo;
+        if(excelEstado.estado === 'permiso' || excelEstado.estado === 'conflicto'){ delete excelPausa[pid]; excelSincronizar(pid, {interactivo:true}); } else excelConfig(); }},
+      el('span', {class:'d'}), el('span', null, m[1])));
+  }
   tr.appendChild(el('button', {class:'iconbtn', title:'Deshacer', ...(undoStack.length ? {} : {disabled:'disabled'}), onclick:deshacer}, '↶'));
   tr.appendChild(el('button', {class:'iconbtn', title:'Rehacer', ...(redoStack.length ? {} : {disabled:'disabled'}), onclick:rehacer}, '↷'));
 }
@@ -1312,6 +1322,7 @@ function toggleMenu(){
     el('button', {onclick:() => { closeMenu(); cambiarLogo(); }}, 'Cambiar logo…'),
     state.logo ? el('button', {onclick:() => { closeMenu(); state.logo = ''; save(); render(); }}, 'Quitar logo') : null,
     el('button', {onclick:() => { closeMenu(); configSync(); }}, 'Sincronización (GitHub)…'),
+    modoActual() === 'seguimiento' ? el('button', {onclick:() => { closeMenu(); excelConfig(); }}, 'Sincronizar con Excel…') : null,
     el('button', {onclick:() => { closeMenu(); exportProyectoJSON(); }}, 'Exportar todo (.json)'),
     el('button', {onclick:() => { closeMenu(); document.getElementById('file-import').click(); }}, 'Importar (.json)'),
     el('button', {onclick:() => { closeMenu(); configPatrones(); }}, 'Patrones de detección'),
@@ -9519,19 +9530,36 @@ async function exportXLSX(){
   if(typeof ExcelJS === 'undefined'){ alert('No se pudo cargar la librería de Excel (sin conexión). Prueba "Exportar CSV".'); return; }
   const wb = new ExcelJS.Workbook();
   wb.creator = 'Vía · Seguimiento';
+  excelLlenarLibro(wb, null);
+  const buf = await wb.xlsx.writeBuffer();
+  descargar((proyActivo().nombre || 'elementos').replace(/[^\w\-]+/g, '_') + '.xlsx', buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
+}
+/* Hojas que la app escribe en el Excel del proyecto (las demás del libro son del usuario) */
+function excelHojasPropias(){ return [...Object.values(hojasTipos()), 'Lugares', 'Vias esquema', 'Documentos']; }
+/* Añade a `wb` las hojas de Seguimiento del proyecto activo: una por tipo de elemento, «Lugares»,
+   «Vias esquema» y «Documentos». La exportación y la sincronización con Excel usan esta misma
+   función, así que los dos Excel tienen el mismo formato.
+   opts.conId: columna «ID» al final de cada hoja de tipo (la sincronización empareja por ella).
+   opts.orden: {nombre de hoja: orderNo} para dejar cada hoja donde estaba en un libro existente. */
+function excelLlenarLibro(wb, opts){
+  opts = opts || {};
+  const nueva = nombre => { const ws = wb.addWorksheet(nombre); if(opts.orden && opts.orden[nombre] != null) ws.orderNo = opts.orden[nombre]; return ws; };
   const base = elementosProy(), hojasT = hojasTipos();
   state.elementTypes.forEach(t => {
     const campos = t.campos.map(r => getCampo(r.campoId)).filter(campoExportable);
-    const ws = wb.addWorksheet(hojasT[t.id]);
+    const ws = nueva(hojasT[t.id]);
     /* «*» solo en los obligatorios siempre (la segunda vía solo lo es si Lado = Entrevías) */
     ws.columns = [{header:'Código', key:'codigo', width:16}, ...campos.map(c => { const ref = t.campos.find(r => r.campoId === c.id);
-      return {header:c.etiqueta + (ref.obligatorio && !(ref.regla && ref.regla.conds && ref.regla.conds.length) ? ' *' : ''), key:c.id, width:22}; })];
+      return {header:c.etiqueta + (ref.obligatorio && !(ref.regla && ref.regla.conds && ref.regla.conds.length) ? ' *' : ''), key:c.id, width:22}; }),
+      ...(opts.conId ? [{header:EXCEL_COL_ID, key:'_id', width:12}] : [])];
     ws.getRow(1).font = {bold:true};
+    /* el ID es la identidad de la fila: en gris y pequeño para que se vea que no se toca */
+    if(opts.conId){ ws.getColumn('_id').font = {color:{argb:'FF9A9A9A'}, size:8}; ws.getRow(1).getCell(campos.length + 2).font = {bold:true, color:{argb:'FF9A9A9A'}}; }
     const filas = base.filter(e => e.tipoId === t.id);
     /* las fechas van como fecha de Excel (dd/mm/aaaa): se ordenan y filtran como fechas y, al
        volver a importarlas, se leen igual que si se escriben a mano en cualquier formato */
     const aFecha = v => { const f = fechaISO(v); if(!f) return v || ''; const [y, m, d] = f.split('-').map(Number); return new Date(Date.UTC(y, m - 1, d)); };
-    filas.forEach(e => { const row = {codigo:e.codigo || ''}; campos.forEach(c => row[c.id] = c.tipo === 'date' ? aFecha(e.valores[c.id]) : (e.valores[c.id] || '')); ws.addRow(row); });
+    filas.forEach(e => { const row = {codigo:e.codigo || ''}; campos.forEach(c => row[c.id] = c.tipo === 'date' ? aFecha(e.valores[c.id]) : (e.valores[c.id] || '')); if(opts.conId) row._id = e.id; ws.addRow(row); });
     campos.forEach(c => { if(c.tipo === 'date'){ ws.getColumn(c.id).numFmt = 'dd/mm/yyyy'; ws.getColumn(c.id).width = 14; } });
     const RELLENO = 15;
     for(let i = 0; i < RELLENO; i++) ws.addRow({codigo:''});
@@ -9550,7 +9578,7 @@ async function exportXLSX(){
   /* lugares con su tipo: al reimportar el Excel se recuperan (hoja «Lugares», como la de Diseño) */
   const lugs = proyActivo().lugares || [];
   if(lugs.length){
-    const wl = wb.addWorksheet('Lugares');
+    const wl = nueva('Lugares');
     wl.columns = [{header:'Nombre', key:'n', width:24}, {header:'Tipo', key:'t', width:16}, {header:'PK inicio', key:'a', width:14}, {header:'PK fin', key:'b', width:14}];
     wl.getRow(1).font = {bold:true};
     lugs.slice().sort((a, b) => a.pkIni - b.pkIni).forEach(l => wl.addRow({n:l.nombre, t:l.tipo || 'Estación', a:toPkStr(l.pkIni), b:toPkStr(l.pkFin)}));
@@ -9559,7 +9587,7 @@ async function exportXLSX(){
      ellas, una ida y vuelta por Excel perdía de qué vía sale cada una y las toperas */
   const vsq = proyActivo().vias || [];
   if(vsq.length){
-    const wv = wb.addWorksheet('Vias esquema');
+    const wv = nueva('Vias esquema');
     wv.columns = [{header:'Nº vía', key:'num', width:10}, {header:'Tipo', key:'tipo', width:14},
       {header:'Sale de la vía', key:'padre', width:16}, {header:'Lugar', key:'lugar', width:20},
       {header:'PK inicio', key:'a', width:14}, {header:'PK fin', key:'b', width:14},
@@ -9572,7 +9600,7 @@ async function exportXLSX(){
   /* documentos y a qué elementos están vinculados (el archivo no va en el Excel) */
   const docs = docsProy();
   if(docs.length){
-    const wd = wb.addWorksheet('Documentos');
+    const wd = nueva('Documentos');
     wd.columns = [{header:'Documento', key:'n', width:34}, {header:'Carpeta', key:'k', width:28}, {header:'Tipo', key:'t', width:18}, {header:'Fecha', key:'f', width:12},
       {header:'Descripción', key:'d', width:30}, {header:'Archivo o enlace', key:'a', width:30}, {header:'Nº elementos', key:'c', width:12}, {header:'Elementos', key:'e', width:60}];
     wd.getRow(1).font = {bold:true};
@@ -9581,8 +9609,6 @@ async function exportXLSX(){
       wd.addRow({n:d.nombre, k:ruta(d), t:d.tipo || '', f:d.fecha || '', d:d.descripcion || '', a:d.archivo ? d.archivo.nombre : (d.enlace || ''), c:es.length,
         e:es.map(e => (e.codigo || (getTipo(e.tipoId) || {}).nombre || '') + (e.valores.f_nserie ? ' (S/N ' + e.valores.f_nserie + ')' : '')).join(', ')}); });
   }
-  const buf = await wb.xlsx.writeBuffer();
-  descargar((proyActivo().nombre || 'elementos').replace(/[^\w\-]+/g, '_') + '.xlsx', buf, 'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet');
 }
 function celTexto(v){
   if(v == null) return '';
@@ -9598,6 +9624,12 @@ async function importarXLSXFile(file){
     const buf = await file.arrayBuffer();
     const wb = new ExcelJS.Workbook();
     try{ await wb.xlsx.load(buf); }catch(err){ alert('No se pudo leer el Excel: ' + err.message); return; }
+    importarLibroExcel(wb, null);
+  });
+}
+/* Importa un libro ya cargado en el proyecto activo (lo usan «Importar Excel» y la primera
+   vinculación de un Excel sin columna ID). alFin se llama al terminar; no se llama si se cancela. */
+function importarLibroExcel(wb, alFin){
     /* 1) leer todas las filas */
     const filas = [];
     let fechasMal = 0, fechasViejas = 0;
@@ -9703,55 +9735,77 @@ async function importarXLSXFile(file){
     /* Geometría del esquema: el Excel que exporta Diseño trae las hojas «Lugares» y «Vias
        esquema». Sin ellas, las vías secundarias, los apartaderos y las toperas no saben de qué
        vía salen ni por qué extremo se conectan, y el esquema sale descuadrado. */
-    let nLug = 0, nVia = 0;
     const prDest = state.proyectos.find(p => p.id === state.proyectoActivo);
-    const hojaPor = n => wb.worksheets.find(w => w.name.trim().toLowerCase() === n);
-    const cabsDe = ws => { const h = ws.getRow(1).values || [], c = {};
-      for(let i = 1; i < h.length; i++) c[celTexto(h[i]).trim().toLowerCase()] = i; return c; };
-    const wsL = hojaPor('lugares');
-    if(wsL && prDest){
-      prDest.lugares = prDest.lugares || [];
-      const c = cabsDe(wsL);
-      for(let r = 2; r <= wsL.rowCount; r++){
-        const g = k => c[k] ? celTexto(wsL.getRow(r).getCell(c[k]).value).trim() : '';
-        const nom = g('nombre'), a = pkNum(g('pk inicio')), b = pkNum(g('pk fin'));
-        if(!nom || !isFinite(a) || !isFinite(b)) continue;
-        const tipo = g('tipo') || tipoLugarDefecto(nom);
-        if(!state.tiposLugar.includes(tipo)) state.tiposLugar.push(tipo);
-        const ya = prDest.lugares.find(l => String(l.nombre || '').toLowerCase() === nom.toLowerCase() && (l.tipo || 'Estación') === tipo);
-        if(ya){ ya.pkIni = Math.min(a, b); ya.pkFin = Math.max(a, b); }
-        else { prDest.lugares.push({id:uid(), nombre:nom, tipo, pkIni:Math.min(a, b), pkFin:Math.max(a, b)}); nLug++; }
-      }
-    }
-    const wsV = hojaPor('vias esquema');
-    if(wsV && prDest){
-      prDest.vias = prDest.vias || [];
-      const c = cabsDe(wsV);
-      const idLug = nom => ((prDest.lugares || []).find(l => String(l.nombre || '').toLowerCase() === String(nom || '').trim().toLowerCase()) || {}).id || 'general';
-      for(let r = 2; r <= wsV.rowCount; r++){
-        const g = k => c[k] ? celTexto(wsV.getRow(r).getCell(c[k]).value).trim() : '';
-        const num = g('nº vía') || g('no via') || g('nº via'), a = pkNum(g('pk inicio')), b = pkNum(g('pk fin'));
-        if(!num || !isFinite(a) || !isFinite(b)) continue;
-        const lug = idLug(g('lugar'));
-        const esGenV = /^general$/i.test(g('tipo'));
-        const rec = {num, padre:esGenV ? '' : (g('sale de la vía') || g('sale de la via') || '1'), lugar:lug,
-          tipo:/topera/i.test(g('tipo')) ? 'topera' : (esGenV ? 'general' : 'secundaria'),
-          pkIni:Math.min(a, b), pkFin:Math.max(a, b),
-          ladoCon:/fin/i.test(g('extremo conectado')) ? 'fin' : 'ini'};
-        const ya = prDest.vias.find(x => String(x.num) === num && (x.lugar || 'general') === lug);
-        if(ya) Object.assign(ya, rec); else { prDest.vias.push(Object.assign({id:uid()}, rec)); nVia++; }
-      }
-    }
+    const {nLug, nVia} = prDest ? excelAplicarGeometria(prDest, excelLeerGeometria(wb), null) : {nLug:0, nVia:0};
     save(); currentView = 'bd'; render();
     alert('Importación completada: ' + res.creados + ' elemento(s) nuevo(s), ' + res.actualizados + ' actualizado(s) con ' + res.camposRellenados + ' campo(s) superpuesto(s)'
       + (res.omitidos ? ', ' + res.omitidos + ' fila(s) repetida(s) omitida(s)' : '') + '.'
       + (nLug || nVia ? '\n· ' + nLug + ' lugar(es) y ' + nVia + ' vía(s) del esquema.' : '')
       + (fechasMal ? '\n· ' + fechasMal + ' fecha(s) no se entendieron y se guardaron tal cual: revísalas.' : '')
       + (fechasViejas ? '\n· ' + fechasViejas + ' fecha(s) anteriores al 01/01/2000 no se importaron (el campo queda como estaba).' : ''));
+    if(alFin) alFin();
     };
     if(!repes.length){ terminar(aplicar()); return; }
     importarRepetidosModal(repes, () => terminar(aplicar()));
+}
+/* Hojas «Lugares» y «Vias esquema» de un libro, ya interpretadas. Cada fila lleva su firma (lo
+   que dice la fila, normalizado): la sincronización con Excel compara firmas para saber qué filas
+   ha cambiado el usuario en el Excel desde la última vez. */
+function excelLeerGeometria(wb){
+  const hojaPor = n => wb.worksheets.find(w => w.name.trim().toLowerCase() === n);
+  const cabsDe = ws => { const h = ws.getRow(1).values || [], c = {};
+    for(let i = 1; i < h.length; i++) c[celTexto(h[i]).trim().toLowerCase()] = i; return c; };
+  const mm = x => Math.round(x * 1000);
+  const lug = [], via = [];
+  const wsL = hojaPor('lugares');
+  if(wsL){
+    const c = cabsDe(wsL);
+    for(let r = 2; r <= wsL.rowCount; r++){
+      const g = k => c[k] ? celTexto(wsL.getRow(r).getCell(c[k]).value).trim() : '';
+      const nom = g('nombre'), a = pkNum(g('pk inicio')), b = pkNum(g('pk fin'));
+      if(!nom || !isFinite(a) || !isFinite(b)) continue;
+      const tipo = g('tipo') || tipoLugarDefecto(nom);
+      lug.push({nom, tipo, a:Math.min(a, b), b:Math.max(a, b), firma:[nom.toLowerCase(), tipo, mm(Math.min(a, b)), mm(Math.max(a, b))].join('|')});
+    }
+  }
+  const wsV = hojaPor('vias esquema');
+  if(wsV){
+    const c = cabsDe(wsV);
+    for(let r = 2; r <= wsV.rowCount; r++){
+      const g = k => c[k] ? celTexto(wsV.getRow(r).getCell(c[k]).value).trim() : '';
+      const num = g('nº vía') || g('no via') || g('nº via'), a = pkNum(g('pk inicio')), b = pkNum(g('pk fin'));
+      if(!num || !isFinite(a) || !isFinite(b)) continue;
+      const esGenV = /^general$/i.test(g('tipo'));
+      const v = {num, lugarNom:g('lugar'), padre:esGenV ? '' : (g('sale de la vía') || g('sale de la via') || '1'),
+        tipo:/topera/i.test(g('tipo')) ? 'topera' : (esGenV ? 'general' : 'secundaria'),
+        pkIni:Math.min(a, b), pkFin:Math.max(a, b), ladoCon:/fin/i.test(g('extremo conectado')) ? 'fin' : 'ini'};
+      via.push(Object.assign(v, {firma:[num, v.lugarNom.toLowerCase(), v.padre, v.tipo, mm(v.pkIni), mm(v.pkFin), v.ladoCon].join('|')}));
+    }
+  }
+  return {lug, via};
+}
+/* Mete en el proyecto los lugares y vías leídos (alta o actualización, nunca borra). Con `saltar`
+   (conjunto de firmas) se omiten las filas que ya estaban así en la última sincronización. */
+function excelAplicarGeometria(prDest, geo, saltar){
+  let nLug = 0, nVia = 0;
+  prDest.lugares = prDest.lugares || [];
+  geo.lug.forEach(L => {
+    if(saltar && saltar.has('L|' + L.firma)) return;
+    if(!state.tiposLugar.includes(L.tipo)) state.tiposLugar.push(L.tipo);
+    const ya = prDest.lugares.find(l => String(l.nombre || '').toLowerCase() === L.nom.toLowerCase() && (l.tipo || 'Estación') === L.tipo);
+    if(ya){ ya.pkIni = L.a; ya.pkFin = L.b; }
+    else { prDest.lugares.push({id:uid(), nombre:L.nom, tipo:L.tipo, pkIni:L.a, pkFin:L.b}); nLug++; }
   });
+  prDest.vias = prDest.vias || [];
+  const idLug = nom => ((prDest.lugares || []).find(l => String(l.nombre || '').toLowerCase() === String(nom || '').trim().toLowerCase()) || {}).id || 'general';
+  geo.via.forEach(V => {
+    if(saltar && saltar.has('V|' + V.firma)) return;
+    const lug = idLug(V.lugarNom);
+    const rec = {num:V.num, padre:V.padre, lugar:lug, tipo:V.tipo, pkIni:V.pkIni, pkFin:V.pkFin, ladoCon:V.ladoCon};
+    const ya = prDest.vias.find(x => String(x.num) === V.num && (x.lugar || 'general') === lug);
+    if(ya) Object.assign(ya, rec); else { prDest.vias.push(Object.assign({id:uid()}, rec)); nVia++; }
+  });
+  return {nLug, nVia};
 }
 /* Lista de filas del Excel que repiten un elemento (del proyecto o del propio Excel) y qué hacer con
    cada una: superponer (el Excel manda en las celdas que trae rellenas), mantener ambos (se crea
@@ -9844,8 +9898,462 @@ function descargar(nombre, contenido, mime){
   setTimeout(() => URL.revokeObjectURL(a.href), 1000);
 }
 
+/* ================= sincronización con un Excel por proyecto =================
+   Cada proyecto de Seguimiento puede tener SU Excel (opcional). Lo que cambia en el Excel entra en
+   la app y lo que cambia en la app se escribe en el Excel. El Excel es el mismo formato que
+   «Exportar Excel» más una columna «ID» al final de cada hoja de tipo: por ella se empareja cada
+   fila con su elemento aunque cambien el código o el PK.
+
+   Cómo se decide qué ha cambiado: tras cada sincronización se guarda la BASE, lo que quedó escrito
+   en el Excel (leído con el mismo lector, así los dos lados se normalizan igual). Celda a celda:
+   si solo cambió la app, se escribe en el Excel; si solo cambió el Excel, entra en la app; si
+   cambiaron las dos de distinta forma es un conflicto y decide el usuario. Borrados: una fila que
+   desaparece del Excel se propone borrar (se pregunta); un elemento borrado en la app desaparece
+   del Excel; borrado en un lado y modificado en el otro, se pregunta.
+
+   Acceso al archivo: hoy con File System Access (Chrome/Edge en el PC; una carpeta de OneDrive
+   sincronizada vale). Todo el acceso pasa por EXCEL_ARCH (leer, escribir, permiso), para poder
+   cambiarlo por Microsoft Graph sin tocar la fusión. El vínculo (el handle del archivo y la base)
+   se guarda en IndexedDB de este navegador; en el proyecto solo queda el nombre del archivo, para
+   que los demás dispositivos sepan que está vinculado. */
+const EXCEL_COL_ID = 'ID';
+const EXCEL_POLL_MS = 5000;
+const excelSoportado = () => typeof window.showOpenFilePicker === 'function' && typeof window.showSaveFilePicker === 'function';
+/* --- almacén del vínculo (IndexedDB, por dispositivo) --- */
+let _excelDb = null;
+function excelDb(){
+  if(!_excelDb) _excelDb = new Promise((res, rej) => {
+    if(typeof indexedDB === 'undefined'){ rej(new Error('este navegador no permite guardar el vínculo')); return; }
+    const rq = indexedDB.open('via-excel', 1);
+    rq.onupgradeneeded = () => rq.result.createObjectStore('vinculos');
+    rq.onsuccess = () => res(rq.result);
+    rq.onerror = () => rej(rq.error);
+  }).catch(e => { _excelDb = null; throw e; });
+  return _excelDb;
+}
+async function excelVinculo(pid){
+  const db = await excelDb();
+  return new Promise((res, rej) => { const rq = db.transaction('vinculos').objectStore('vinculos').get(pid); rq.onsuccess = () => res(rq.result || null); rq.onerror = () => rej(rq.error); });
+}
+async function excelGuardarVinculo(pid, v){
+  const db = await excelDb();
+  return new Promise((res, rej) => { const tx = db.transaction('vinculos', 'readwrite'); const st = tx.objectStore('vinculos');
+    v ? st.put(v, pid) : st.delete(pid); tx.oncomplete = () => res(true); tx.onerror = () => rej(tx.error); });
+}
+/* --- acceso al archivo: lo único que cambia al pasar a OneDrive por Graph --- */
+const EXCEL_ARCH = {
+  nombre: h => h.name,
+  async permiso(h, pedir){
+    const o = {mode:'readwrite'}, hh = /** @type {any} */ (h);
+    if(!hh.queryPermission) return 'granted';
+    let p = await hh.queryPermission(o);
+    if(p !== 'granted' && pedir) p = await hh.requestPermission(o);
+    return p;
+  },
+  /* firma = cuándo se guardó y cuánto ocupa: si cambia, alguien ha guardado el Excel */
+  async firma(h){ const f = await h.getFile(); return f.lastModified + '|' + f.size; },
+  async leer(h){ const f = await h.getFile(); return {buf:await f.arrayBuffer(), firma:f.lastModified + '|' + f.size}; },
+  /* con el Excel abierto en el PC, Windows no deja reemplazar el archivo: falla y se reintenta */
+  async escribir(h, buf){ const w = await h.createWritable(); try{ await w.write(buf); await w.close(); }catch(e){ try{ await w.abort(); }catch(e2){} throw e; } },
+  async elegirNuevo(nombre){ return window.showSaveFilePicker({suggestedName:nombre, types:[{description:'Libro de Excel', accept:{'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':['.xlsx']}}]}); },
+  async elegirExistente(){ const [h] = await window.showOpenFilePicker({multiple:false, types:[{description:'Libro de Excel', accept:{'application/vnd.openxmlformats-officedocument.spreadsheetml.sheet':['.xlsx']}}]}); return h; }
+};
+/* estado que se pinta en la cabecera (solo el proyecto activo) */
+let excelEstado = {pid:null, estado:'off', msg:'', ultima:0};
+let excelBusy = false, excelPausa = {}, excelTimer = null;
+function excelSetEstado(pid, estado, msg){
+  excelEstado = {pid, estado, msg:msg || '', ultima:estado === 'ok' ? Date.now() : excelEstado.ultima};
+  const tr = document.getElementById('topright'); if(tr) renderTopRight();
+}
+/* --- lectura del libro --- */
+/* valor de una celda o de la app, escrito igual por los dos lados (fechas en AAAA-MM-DD) */
+function excelNorm(cid, v){
+  const c = getCampo(cid) || {};
+  if(c.tipo === 'date'){ const f = fechaISO(v); if(f) return f; }
+  return vStr(v).trim();
+}
+/* filas de elementos del libro: por hoja de tipo, columnas por etiqueta (como el importador) y la
+   columna «ID». `valores` solo lleva las columnas que el Excel trae: si el usuario quita una
+   columna, ese campo no se toca. `presentes` = tipos cuya hoja está en el libro. */
+function excelSyncLeer(wb){
+  const hojasT = hojasTipos(), filas = [], presentes = new Set();
+  let fechasViejas = 0;
+  const crudo = v => (v && typeof v === 'object' && !(v instanceof Date) && v.result != null) ? v.result : v;
+  state.elementTypes.forEach(t => {
+    const ws = wb.worksheets.find(w => w.name === hojasT[t.id]); if(!ws) return;
+    presentes.add(t.id);
+    const campos = t.campos.map(r => getCampo(r.campoId)).filter(campoExportable);
+    const header = ws.getRow(1).values || [];
+    const colFor = {}, usados = new Set(); let colId = 0;
+    for(let i = 2; i < header.length; i++){
+      const h = celTexto(header[i]).replace(/\s*\*$/, '').trim();
+      if(h === EXCEL_COL_ID && !colId){ colId = i; continue; }
+      const c = campos.find(cc => cc.etiqueta === h && !usados.has(cc.id)); if(c){ colFor[i] = c.id; usados.add(c.id); }
+    }
+    for(let r = 2; r <= ws.rowCount; r++){
+      const row = ws.getRow(r);
+      const id = colId ? celTexto(row.getCell(colId).value).trim() : '';
+      const cod = celTexto(row.getCell(1).value).trim();
+      const valores = {}; let algo = false;
+      Object.keys(colFor).forEach(i => {
+        const cid = colFor[i], cell = row.getCell(+i).value;
+        let v = celTexto(cell).trim();
+        if(v && (getCampo(cid) || {}).tipo === 'date'){ const f = fechaISO(crudo(cell)) || fechaISO(v); if(f && f < FECHA_MIN){ fechasViejas++; return; } if(f) v = f; }
+        valores[cid] = v; if(v) algo = true;
+      });
+      if(!id && !cod && !algo) continue;
+      filas.push({t, id, cod, valores, vacia:!cod && !algo, hoja:ws.name, fila:r,
+        firma:t.id + '|' + cod + '|' + JSON.stringify(Object.keys(valores).sort().map(k => [k, valores[k]]))});
+    }
+  });
+  return {filas, presentes, fechasViejas, tieneId:wb.worksheets.some(ws => (ws.getRow(1).values || []).some(v => celTexto(v).trim() === EXCEL_COL_ID))};
+}
+/* base de la próxima sincronización = lo que hay en el libro: elementos por ID y firmas de lugares y vías */
+function excelBaseDe(wb){
+  const lect = excelSyncLeer(wb), geo = excelLeerGeometria(wb), elems = {};
+  lect.filas.forEach(f => { if(f.id) elems[f.id] = {t:f.t.id, cod:f.cod, valores:f.valores}; });
+  const wd = wb.worksheets.find(w => w.name.trim().toLowerCase() === 'documentos'), docs = [];
+  if(wd) for(let r = 1; r <= wd.rowCount; r++) docs.push((wd.getRow(r).values || []).map(celTexto).join('\t'));
+  return {elems, geo:[...geo.lug.map(L => 'L|' + L.firma), ...geo.via.map(V => 'V|' + V.firma)], docs};
+}
+/* huella de lo que la app escribiría en el Excel: si cambia, hay algo que llevar al Excel */
+function excelHuellaApp(pid){
+  const pr = state.proyectos.find(p => p.id === pid); if(!pr) return '';
+  const els = state.elementos.filter(e => e.proyectoId === pid && !e.borrado).map(e => [e.id, e.tipoId, e.codigo, e.valores]);
+  return fotoId(JSON.stringify([els, pr.lugares || [], pr.vias || [], pr.documentos || [], pr.carpetasDoc || []]));
+}
+/* --- fusión --- */
+function excelPlan(pid, lect, base){
+  const propios = state.elementos.filter(e => e.proyectoId === pid);
+  const vivos = new Map(propios.filter(e => !e.borrado).map(e => [e.id, e]));
+  const muertos = new Map(propios.filter(e => e.borrado).map(e => [e.id, e]));
+  const B = (base && base.elems) || {};
+  const aVal = (e, k) => k === '#cod' ? vStr(e.codigo).trim() : excelNorm(k, e.valores[k]);
+  const xVal = (f, k) => k === '#cod' ? f.cod : f.valores[k];
+  const bVal = (b, k) => !b ? undefined : (k === '#cod' ? b.cod : b.valores[k]);
+  const claves = f => ['#cod', ...Object.keys(f.valores)];
+  const plan = {cambios:new Map(), altas:[], bajas:[], conflictos:[], vistos:new Set()};
+  const cambio = (e, k, v) => { if(!plan.cambios.has(e.id)) plan.cambios.set(e.id, {e, v:{}}); plan.cambios.get(e.id).v[k] = v; };
+  /* elemento de la app frente a su fila del Excel, campo a campo */
+  const comparar = (e, f) => {
+    const b = B[e.id];
+    claves(f).forEach(k => {
+      const a = aVal(e, k), x = xVal(f, k), bb = bVal(b, k);
+      if(a === x) return;
+      if(bb !== undefined && a === bb){ cambio(e, k, x); return; }   /* solo cambió el Excel */
+      if(bb !== undefined && x === bb) return;                        /* solo cambió la app */
+      plan.conflictos.push({tipo:'celda', e, f, k, a, x, elige:'app'});
+    });
+  };
+  const sinCambiosDesdeBase = (e, b) => !!b && ['#cod', ...Object.keys(b.valores)].every(k => aVal(e, k) === bVal(b, k));
+  lect.filas.forEach(f => {
+    let id = f.id;
+    if(id && plan.vistos.has(id)) id = '';               /* fila copiada con su ID: es otra fila */
+    if(!id && base && base.altasPend && base.altasPend[f.firma] && vivos.has(base.altasPend[f.firma])) id = base.altasPend[f.firma];
+    const e = id ? vivos.get(id) : null;
+    if(e && f.vacia) return;                              /* fila vaciada = borrada en el Excel */
+    if(e && e.tipoId !== f.t.id){ plan.altas.push(f); return; }   /* movida a otra hoja: alta aquí, baja allí */
+    if(e){ plan.vistos.add(id); comparar(e, f); return; }
+    if(f.vacia) return;
+    const m = id ? muertos.get(id) : null;
+    if(m){
+      plan.vistos.add(id);
+      const b = B[id];
+      /* borrado en la app: si la fila sigue como quedó, desaparece del Excel al escribir */
+      if(b && claves(f).every(k => xVal(f, k) === bVal(b, k))) return;
+      plan.conflictos.push({tipo:'bajaApp', e:m, f, elige:'app'});
+      return;
+    }
+    plan.altas.push(f);
+  });
+  vivos.forEach((e, id) => {
+    if(plan.vistos.has(id) || !lect.presentes.has(e.tipoId)) return;
+    const b = B[id];
+    if(!b) return;                                        /* nuevo en la app: se escribe */
+    if(sinCambiosDesdeBase(e, b)) plan.bajas.push({e, borrar:true});
+    else plan.conflictos.push({tipo:'bajaExcel', e, elige:'app'});
+  });
+  return plan;
+}
+/* aplica el plan (con lo que haya elegido el usuario) y devuelve las altas para recordar su ID */
+function excelAplicar(pid, plan, geo, base){
+  const now = Date.now(), pr = state.proyectos.find(p => p.id === pid);
+  const prevAct = state.proyectoActivo; state.proyectoActivo = pid;   /* registrarCambio va al proyecto activo */
+  const nomE = e => e.codigo || (getTipo(e.tipoId) || {}).nombre || '';
+  const setK = (e, k, v) => { if(k === '#cod') e.codigo = v; else e.valores[k] = v; };
+  let nMod = 0, nAlta = 0, nBaja = 0, nRest = 0;
+  const editar = (e, vals) => {
+    const ks = Object.keys(vals); if(!ks.length) return;
+    histGuardar(e, now, 'Excel');
+    ks.forEach(k => setK(e, k, vals[k]));
+    e.modificado = now; nMod++;
+    registrarCambio('edición (Excel)', nomE(e) + ': ' + ks.map(k => k === '#cod' ? 'Código' : ((getCampo(k) || {}).etiqueta || k)).slice(0, 6).join(', ') + (ks.length > 6 ? '…' : ''), e.id);
+  };
+  /* conflictos de celda resueltos a favor del Excel se suman a los cambios del Excel */
+  plan.conflictos.filter(c => c.tipo === 'celda' && c.elige === 'excel').forEach(c => {
+    if(!plan.cambios.has(c.e.id)) plan.cambios.set(c.e.id, {e:c.e, v:{}});
+    plan.cambios.get(c.e.id).v[c.k] = c.x;
+  });
+  plan.cambios.forEach(({e, v}) => editar(e, v));
+  const altasPend = {};
+  plan.altas.forEach(f => {
+    const nid = uid();
+    state.elementos.push({id:nid, proyectoId:pid, tipoId:f.t.id, codigo:f.cod, valores:Object.assign({}, f.valores), hist:[], plano:null, creado:now, modificado:now});
+    registrarCambio('alta (Excel)', (f.cod || f.t.nombre) + ' (' + f.t.nombre + ')', nid);
+    altasPend[f.firma] = nid; nAlta++;
+  });
+  const baja = e => { e.borrado = now; e.modificado = now; nBaja++; registrarCambio('baja (Excel)', nomE(e), e.id); };
+  plan.bajas.filter(b => b.borrar).forEach(b => baja(b.e));
+  plan.conflictos.forEach(c => {
+    if(c.tipo === 'bajaExcel' && c.elige === 'excel') baja(c.e);
+    if(c.tipo === 'bajaApp' && c.elige === 'excel'){
+      histGuardar(c.e, now, 'Excel');
+      delete c.e.borrado; c.e.modificado = now;
+      c.e.codigo = c.f.cod; Object.assign(c.e.valores, c.f.valores);
+      registrarCambio('alta (Excel)', 'Recuperado desde el Excel: ' + nomE(c.e), c.e.id); nRest++;
+    }
+  });
+  const g = pr ? excelAplicarGeometria(pr, geo, new Set((base && base.geo) || [])) : {nLug:0, nVia:0};
+  state.proyectoActivo = prevAct;
+  return {altasPend, nMod, nAlta, nBaja, nRest, nLug:g.nLug, nVia:g.nVia};
+}
+/* ventana para resolver conflictos y confirmar borrados; resuelve true (aplicar) o false (dejarlo) */
+function excelRevisar(plan, nombreArchivo){
+  return new Promise(resolve => {
+    let hecho = false;
+    const tNom = e => (getTipo(e.tipoId) || {}).nombre || '';
+    const ver = (k, v) => { if(!v) return '(vacío)'; const c = k === '#cod' ? {} : (getCampo(k) || {}); const iso = c.tipo === 'date' ? fechaISO(v) : ''; return iso ? iso.split('-').reverse().join('/') : v; };
+    const selects = [];
+    const sel = (c, opA, opX) => { const s = el('select', {style:'width:auto'}, el('option', {value:'app'}, opA), el('option', {value:'excel'}, opX));
+      s.value = c.elige; s.addEventListener('change', () => { c.elige = s.value; }); selects.push({s, c}); return s; };
+    const body = el('div', null, el('p', {class:'hint', style:'margin-top:0'},
+      'El Excel «' + nombreArchivo + '» y la app tienen cambios que no se pueden juntar solos. Elige qué se queda. Lo que no aparece aquí se sincroniza sin preguntar.'));
+    const celdas = plan.conflictos.filter(c => c.tipo === 'celda'), bApp = plan.conflictos.filter(c => c.tipo === 'bajaApp'), bExc = plan.conflictos.filter(c => c.tipo === 'bajaExcel');
+    if(plan.conflictos.length){
+      body.appendChild(el('div', {class:'chips'}, el('span', {class:'lab'}, 'A todos:'),
+        el('button', {type:'button', class:'btn sm ghost', onclick:() => { plan.conflictos.forEach(c => c.elige = 'app'); selects.forEach(x => x.s.value = x.c.elige); }}, 'Lo de la app'),
+        el('button', {type:'button', class:'btn sm ghost', onclick:() => { plan.conflictos.forEach(c => c.elige = 'excel'); selects.forEach(x => x.s.value = x.c.elige); }}, 'Lo del Excel')));
+    }
+    if(celdas.length){
+      const tb = el('table', {class:'dztbl'});
+      tb.appendChild(el('tr', null, ...['Tipo', 'Elemento', 'Campo', 'En la app', 'En el Excel', 'Se queda'].map(h => el('th', null, h))));
+      celdas.forEach(c => tb.appendChild(el('tr', null, el('td', null, tNom(c.e)), el('td', null, c.e.codigo || '—'),
+        el('td', null, c.k === '#cod' ? 'Código' : ((getCampo(c.k) || {}).etiqueta || c.k)), el('td', null, ver(c.k, c.a)), el('td', null, ver(c.k, c.x)),
+        el('td', null, sel(c, 'La app', 'El Excel')))));
+      body.appendChild(el('h3', {style:'margin:12px 0 6px;font-size:14px'}, 'Misma celda cambiada en los dos sitios (' + celdas.length + ')'));
+      body.appendChild(el('div', {style:'overflow:auto'}, tb));
+    }
+    if(bExc.length || bApp.length){
+      const tb = el('table', {class:'dztbl'});
+      tb.appendChild(el('tr', null, ...['Tipo', 'Elemento', 'Qué pasó', 'Qué hacer'].map(h => el('th', null, h))));
+      bExc.forEach(c => tb.appendChild(el('tr', null, el('td', null, tNom(c.e)), el('td', null, c.e.codigo || '—'),
+        el('td', null, 'Borrado en el Excel y modificado en la app'), el('td', null, sel(c, 'Mantenerlo', 'Borrarlo')))));
+      bApp.forEach(c => tb.appendChild(el('tr', null, el('td', null, tNom(c.e)), el('td', null, c.e.codigo || '—'),
+        el('td', null, 'Borrado en la app y modificado en el Excel'), el('td', null, sel(c, 'Dejarlo borrado', 'Recuperarlo con lo del Excel')))));
+      body.appendChild(el('h3', {style:'margin:12px 0 6px;font-size:14px'}, 'Borrado en un lado y cambiado en el otro'));
+      body.appendChild(el('div', {style:'overflow:auto'}, tb));
+    }
+    if(plan.bajas.length){
+      const chks = [];
+      const tb = el('table', {class:'dztbl'});
+      tb.appendChild(el('tr', null, ...['Borrar', 'Tipo', 'Elemento', 'PK'].map(h => el('th', null, h))));
+      plan.bajas.forEach(b => { const ck = el('input', {type:'checkbox', checked:'checked'}); ck.addEventListener('change', () => { b.borrar = ck.checked; }); chks.push({ck, b});
+        const q = elemPK(b.e); const pk = !isNaN(q.ini) && !isNaN(q.fin) ? toPkMas(q.ini) + ' – ' + toPkMas(q.fin) : (!isNaN(q.pu) ? toPkMas(q.pu) : '—');
+        tb.appendChild(el('tr', null, el('td', null, ck), el('td', null, tNom(b.e)), el('td', null, b.e.codigo || '—'), el('td', null, pk))); });
+      body.appendChild(el('h3', {style:'margin:12px 0 6px;font-size:14px'}, 'Filas quitadas del Excel (' + plan.bajas.length + ')'));
+      body.appendChild(el('p', {class:'hint', style:'margin:0 0 6px'}, 'Los marcados se borran en la app (se puede deshacer con ↶). Los que desmarques vuelven a escribirse en el Excel.'));
+      body.appendChild(el('div', {class:'chips'},
+        el('button', {type:'button', class:'btn sm ghost', onclick:() => chks.forEach(x => { x.ck.checked = true; x.b.borrar = true; })}, 'Marcar todos'),
+        el('button', {type:'button', class:'btn sm ghost', onclick:() => chks.forEach(x => { x.ck.checked = false; x.b.borrar = false; })}, 'Desmarcar todos')));
+      body.appendChild(el('div', {style:'overflow:auto;max-height:320px'}, tb));
+    }
+    openModal('Sincronizar con Excel · revisar', body, () => { hecho = true; resolve(true); });
+    alCerrarModal = () => { if(!hecho) resolve(false); };
+    if(modalEl){
+      const m = /** @type {HTMLElement} */ (modalEl.querySelector('.modal')); if(m) m.style.maxWidth = '1000px';
+      const g = modalEl.querySelector('.modal-f .btn.red'); if(g) g.textContent = 'Aplicar y sincronizar';
+    }
+  });
+}
+/* ¿se puede sincronizar ahora este proyecto? (no en Diseño, ni finalizado, ni viendo a fecha) */
+function excelBloqueo(pr){
+  if(!pr) return 'sin proyecto';
+  if((pr.modo || 'seguimiento') !== 'seguimiento') return 'solo en Seguimiento';
+  if(pr.finalizado) return 'proyecto finalizado';
+  if(fechaVista) return 'viendo a fecha pasada';
+  return '';
+}
+/* Sincroniza el proyecto `pid` con su Excel. opts.interactivo: viene de un clic (puede pedir
+   permiso). opts.base0: primera vez con un Excel que ya trae IDs (sin base: toda diferencia es conflicto). */
+async function excelSincronizar(pid, opts){
+  opts = opts || {};
+  if(excelBusy || typeof ExcelJS === 'undefined') return;
+  const pr = state.proyectos.find(p => p.id === pid);
+  const bloq = excelBloqueo(pr); if(bloq){ excelSetEstado(pid, 'off', bloq); return; }
+  const v = await excelVinculo(pid).catch(() => null); if(!v || !v.handle){ excelSetEstado(pid, pr.excelSync ? 'fuera' : 'off'); return; }
+  excelBusy = true;
+  try{
+    if(await EXCEL_ARCH.permiso(v.handle, !!opts.interactivo) !== 'granted'){ excelSetEstado(pid, 'permiso', 'El navegador pide permiso otra vez para el archivo: pulsa para darlo.'); return; }
+    excelSetEstado(pid, 'busy');
+    let leido;
+    /* Excel recién creado: se escribe entero, aunque el archivo elegido existiera */
+    try{ leido = opts.nuevo ? {buf:new ArrayBuffer(0), firma:await EXCEL_ARCH.firma(v.handle)} : await EXCEL_ARCH.leer(v.handle); }
+    catch(e){ excelSetEstado(pid, 'falta', 'No se puede leer «' + EXCEL_ARCH.nombre(v.handle) + '»: ' + (e.message || e.name) + '. ¿Se ha movido o renombrado? Si está en OneDrive, márcalo como «Mantener siempre en este dispositivo».'); return; }
+    const wb = new ExcelJS.Workbook();
+    if(leido.buf.byteLength){ try{ await wb.xlsx.load(leido.buf); }catch(e){ excelSetEstado(pid, 'error', 'El archivo no se puede leer como Excel (' + e.message + '). Si se estaba guardando, se reintenta solo.'); return; } }
+    const lect = excelSyncLeer(wb), geo = excelLeerGeometria(wb), baseLeida = excelBaseDe(wb);
+    const plan = excelPlan(pid, lect, v.base);
+    let res = null;
+    const hayExcel = plan.cambios.size || plan.altas.length || plan.bajas.length || plan.conflictos.length;
+    if(hayExcel){
+      if(plan.conflictos.length || plan.bajas.length){
+        if(!opts.interactivo && excelPausa[pid]){ excelSetEstado(pid, 'conflicto', 'Hay cambios que revisar: pulsa para verlos.'); return; }
+        excelBusy = false;   /* mientras la ventana está abierta, el sondeo se para por modalEl */
+        const ok = await excelRevisar(plan, EXCEL_ARCH.nombre(v.handle));
+        excelBusy = true;
+        if(!ok){ excelPausa[pid] = true; excelSetEstado(pid, 'conflicto', 'Hay cambios que revisar: pulsa para verlos.'); return; }
+        /* mientras se decidía pudo guardarse el Excel otra vez: entonces se vuelve a empezar */
+        if(await EXCEL_ARCH.firma(v.handle) !== leido.firma){ excelBusy = false; return excelSincronizar(pid, opts); }
+      }
+      delete excelPausa[pid];
+      res = excelAplicar(pid, plan, geo, v.base);
+      save();
+    } else {
+      const g = excelAplicarGeometria(pr, geo, new Set((v.base && v.base.geo) || []));
+      if(g.nLug || g.nVia) save();
+      delete excelPausa[pid];
+    }
+    /* altas que el Excel aún no tiene con su ID (si no se puede escribir, se reconocen la próxima vez por su contenido) */
+    const altasPend = Object.assign({}, (v.base && v.base.altasPend) || {}, res ? res.altasPend : {});
+    /* lo que la app escribiría: si es igual a lo que hay, el archivo no se toca (OneDrive no sube nada) */
+    const prevAct = state.proyectoActivo; state.proyectoActivo = pid;
+    const orden = {}; wb.worksheets.forEach(ws => { orden[ws.name] = ws.orderNo; });
+    const propias = new Set(excelHojasPropias());
+    /* las hojas de la app se rehacen; las demás hojas del libro (del usuario) se quedan como están */
+    wb.worksheets.filter(ws => propias.has(ws.name)).forEach(ws => wb.removeWorksheet(ws.id));
+    try{ excelLlenarLibro(wb, {conId:true, orden}); } finally { state.proyectoActivo = prevAct; }
+    if(!wb.creator) wb.creator = 'Raildesign';
+    const buf = await wb.xlsx.writeBuffer();
+    const nuevo = new ExcelJS.Workbook(); await nuevo.xlsx.load(buf);
+    const baseNueva = excelBaseDe(nuevo);
+    const iguales = !!leido.buf.byteLength && JSON.stringify(baseLeida) === JSON.stringify(baseNueva) && !lect.filas.some(f => !f.id);
+    const guardarBase = async () => { v.base = Object.assign(baseNueva, {altasPend:{}}); v.huella = excelHuellaApp(pid); v.pendiente = false; v.firma = await EXCEL_ARCH.firma(v.handle); v.ultima = Date.now(); await excelGuardarVinculo(pid, v); };
+    if(iguales && !opts.forzar){ await guardarBase(); excelSetEstado(pid, 'ok', excelResumen(res)); if(res) render(); return; }
+    /* justo antes de escribir: si el Excel se ha guardado mientras tanto, no se pisa (se vuelve a leer en la siguiente vuelta) */
+    if(await EXCEL_ARCH.firma(v.handle) !== leido.firma){ v.base = Object.assign(v.base || {elems:{}, geo:[]}, {altasPend}); await excelGuardarVinculo(pid, v); excelSetEstado(pid, 'busy'); if(res) render(); return; }
+    try{ await EXCEL_ARCH.escribir(v.handle, buf); }
+    catch(e){
+      /* la base NO cambia: lo que el Excel no tiene sigue contando como cambio de la app */
+      v.base = Object.assign(v.base || {elems:{}, geo:[]}, {altasPend}); v.pendiente = true; v.huella = excelHuellaApp(pid);
+      await excelGuardarVinculo(pid, v);
+      excelSetEstado(pid, 'pendiente', 'No se puede escribir en el Excel (' + (e.name === 'NoModificationAllowedError' || e.name === 'InvalidStateError' ? 'está abierto' : (e.message || e.name)) + '). Ciérralo o guárdalo y se escribirá solo.' + (res ? ' ' + excelResumen(res) : ''));
+      if(res) render(); return;
+    }
+    await guardarBase();
+    excelSetEstado(pid, 'ok', excelResumen(res));
+    if(res) render();
+  } catch(e){
+    excelSetEstado(pid, 'error', 'Error al sincronizar: ' + (e.message || e));
+  } finally { excelBusy = false; }
+}
+function excelResumen(r){
+  if(!r) return '';
+  const p = [];
+  if(r.nAlta) p.push(r.nAlta + ' alta(s)'); if(r.nMod) p.push(r.nMod + ' modificado(s)'); if(r.nBaja) p.push(r.nBaja + ' borrado(s)');
+  if(r.nRest) p.push(r.nRest + ' recuperado(s)'); if(r.nLug || r.nVia) p.push(r.nLug + ' lugar(es) y ' + r.nVia + ' vía(s) nuevos');
+  return p.length ? 'Desde el Excel: ' + p.join(', ') + '.' : '';
+}
+/* sondeo: cada pocos segundos mira si el Excel se ha guardado o la app ha cambiado */
+async function excelTick(){
+  try{
+    if(!excelSoportado() || excelBusy || modalEl || document.hidden) return;
+    const pid = state.proyectoActivo, pr = proyActivo();
+    if(!pr || excelBloqueo(pr)){ if(excelEstado.estado !== 'off' || excelEstado.pid !== pid) excelSetEstado(pid, 'off', pr ? excelBloqueo(pr) : ''); return; }
+    const v = await excelVinculo(pid).catch(() => null);
+    if(!v || !v.handle){ const e = pr.excelSync ? 'fuera' : 'off'; if(excelEstado.estado !== e || excelEstado.pid !== pid) excelSetEstado(pid, e); return; }
+    if(excelPausa[pid]){ if(excelEstado.estado !== 'conflicto' || excelEstado.pid !== pid) excelSetEstado(pid, 'conflicto', 'Hay cambios que revisar: pulsa para verlos.'); return; }
+    if(await EXCEL_ARCH.permiso(v.handle, false) !== 'granted'){ if(excelEstado.estado !== 'permiso' || excelEstado.pid !== pid) excelSetEstado(pid, 'permiso', 'El navegador pide permiso otra vez para el archivo: pulsa para darlo.'); return; }
+    let firma = '';
+    try{ firma = await EXCEL_ARCH.firma(v.handle); }catch(e){ excelSetEstado(pid, 'falta', 'No se encuentra «' + EXCEL_ARCH.nombre(v.handle) + '». ¿Se ha movido o renombrado?'); return; }
+    if(firma !== v.firma || v.pendiente || excelHuellaApp(pid) !== v.huella || excelEstado.pid !== pid || !['ok', 'pendiente'].includes(excelEstado.estado)) await excelSincronizar(pid);
+  } catch(e){ /* el siguiente sondeo lo vuelve a intentar */ }
+}
+function excelArrancar(){
+  if(excelTimer || !excelSoportado()) return;
+  excelTimer = setInterval(excelTick, EXCEL_POLL_MS);
+  /* al volver de Excel a la pestaña, sin esperar al siguiente sondeo */
+  window.addEventListener('focus', () => setTimeout(excelTick, 300));
+  document.addEventListener('visibilitychange', () => { if(!document.hidden) setTimeout(excelTick, 300); });
+  setTimeout(excelTick, 1500);
+}
+/* --- ventana de configuración (Ajustes → Sincronizar con Excel) --- */
+async function excelConfig(){
+  const pr = proyActivo(); if(!pr) return;
+  const body = el('div', null);
+  const pie = [];
+  if(!excelSoportado()){
+    body.appendChild(el('p', null, 'Este navegador no permite trabajar con un archivo del ordenador. Usa Chrome o Edge en el PC.'));
+    body.appendChild(el('p', {class:'hint'}, 'En el móvil se sigue trabajando como siempre: lo que cambies llega al Excel cuando abras la app en el PC donde está vinculado.'));
+    openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); return;
+  }
+  const bloq = excelBloqueo(pr);
+  const v = await excelVinculo(pr.id).catch(() => null);
+  body.appendChild(el('p', {class:'hint', style:'margin-top:0'},
+    'Este proyecto puede tener su propio Excel. Lo que guardes en el Excel entra en la app y lo que cambies en la app se escribe en el Excel (cada pocos segundos, mientras la app está abierta). ' +
+    'El Excel es el mismo que «Exportar Excel» con una columna «ID» al final de cada hoja: no la borres ni la cambies, es lo que une cada fila con su elemento. ' +
+    'Si lo pones en una carpeta de OneDrive, márcala como «Mantener siempre en este dispositivo».'));
+  if(bloq) body.appendChild(el('p', {style:'color:var(--amb);font-weight:600'}, 'Ahora no se sincroniza: ' + bloq + '.'));
+  const btn = (txt, fn, cls) => el('button', {type:'button', class:'btn sm' + (cls ? ' ' + cls : ''), onclick:fn}, txt);
+  if(v && v.handle){
+    const est = excelEstado.pid === pr.id ? excelEstado : {estado:'', msg:''};
+    body.appendChild(el('div', {class:'field'}, el('span', {class:'flab'}, 'Excel vinculado en este equipo'), el('div', null, el('b', null, EXCEL_ARCH.nombre(v.handle)))));
+    body.appendChild(el('p', {class:'hint'}, 'Última sincronización: ' + (v.ultima ? new Date(v.ultima).toLocaleString('es-ES') : 'todavía no') + (est.msg ? ' · ' + est.msg : '')));
+    body.appendChild(el('div', {class:'chips'},
+      btn('Sincronizar ahora', async () => { closeModal(); delete excelPausa[pr.id]; await excelSincronizar(pr.id, {interactivo:true}); }, 'red'),
+      btn('Cambiar de archivo…', () => excelVincular(pr, false)),
+      btn('Desvincular', async () => {
+        if(!confirm('¿Dejar de sincronizar «' + pr.nombre + '» con «' + EXCEL_ARCH.nombre(v.handle) + '»? El Excel y los datos de la app no se borran.')) return;
+        await excelGuardarVinculo(pr.id, null); delete pr.excelSync; delete excelPausa[pr.id]; save(); closeModal(); excelSetEstado(pr.id, 'off'); render();
+      })));
+  } else {
+    if(pr.excelSync) body.appendChild(el('p', null, 'Este proyecto está vinculado a «' + pr.excelSync.archivo + '» en otro equipo. Si ese archivo está también aquí (por ejemplo, en OneDrive), vincúlalo en este equipo con «Vincular Excel existente».'));
+    body.appendChild(el('div', {class:'chips'},
+      btn('Crear Excel nuevo…', () => excelVincular(pr, true), 'red'),
+      btn('Vincular Excel existente…', () => excelVincular(pr, false))));
+    body.appendChild(el('p', {class:'hint'}, '«Crear» escribe un Excel con los datos actuales del proyecto. «Vincular» usa uno que ya tengas: si ya tiene la columna ID se emparejan las filas por ella; si no, se importa una vez como con «Importar Excel» (por tipo, código y estación) y después se le añade la columna ID.'));
+  }
+  openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar');
+}
+async function excelVincular(pr, nuevo){
+  if(soloLectura()) return;
+  if(typeof ExcelJS === 'undefined'){ alert('No se pudo cargar la librería de Excel (sin conexión).'); return; }
+  let h;
+  try{ h = nuevo ? await EXCEL_ARCH.elegirNuevo((pr.nombre || 'proyecto').replace(/[^\w\-]+/g, '_') + '.xlsx') : await EXCEL_ARCH.elegirExistente(); }
+  catch(e){ if(e && e.name === 'AbortError') return; alert('No se pudo abrir el archivo: ' + (e.message || e)); return; }
+  if(await EXCEL_ARCH.permiso(h, true) !== 'granted'){ alert('Sin permiso de escritura en el archivo no se puede sincronizar.'); return; }
+  closeModal();
+  state.proyectoActivo = pr.id;
+  const fin = async base => {
+    await excelGuardarVinculo(pr.id, {handle:h, base, firma:'', huella:'', pendiente:false, ultima:0});
+    pr.excelSync = {archivo:EXCEL_ARCH.nombre(h)}; delete excelPausa[pr.id]; save();
+    await excelSincronizar(pr.id, {interactivo:true, forzar:true, nuevo});
+    render();
+  };
+  if(nuevo){ await fin({elems:{}, geo:[]}); return; }
+  let leido;
+  try{ leido = await EXCEL_ARCH.leer(h); }catch(e){ alert('No se puede leer el archivo: ' + (e.message || e.name)); return; }
+  const wb = new ExcelJS.Workbook();
+  if(leido.buf.byteLength){ try{ await wb.xlsx.load(leido.buf); }catch(e){ alert('No se pudo leer el Excel: ' + e.message); return; } }
+  const lect = excelSyncLeer(wb);
+  if(lect.tieneId || !lect.filas.length){ await fin(null); return; }
+  if(!confirm('«' + EXCEL_ARCH.nombre(h) + '» no tiene la columna ID. Se importa ahora como con «Importar Excel» (emparejando por tipo, código y estación; te preguntará por las filas repetidas) y después se reescribe con la columna ID. ¿Seguir?')) return;
+  importarLibroExcel(wb, () => { fin({elems:{}, geo:[]}); });
+}
+
 /* ================= modal genérico ================= */
 let modalEl = null;
+/* se llama una vez cuando se cierra la ventana actual (guardando o no); lo pone quien abre la ventana */
+let alCerrarModal = null;
 function openModal(titulo, bodyNode, onSave, onDelete, txtGuardar){
   closeModal();
   const btnDel = onDelete ? el('button', {class:'btn danger', onclick:() => { if(onDelete() !== false) closeModal(); }}, 'Borrar') : null;
@@ -9862,7 +10370,7 @@ function openModal(titulo, bodyNode, onSave, onDelete, txtGuardar){
   );
   document.body.appendChild(modalEl);
 }
-function closeModal(){ if(modalEl){ modalEl.remove(); modalEl = null; } }
+function closeModal(){ if(modalEl){ modalEl.remove(); modalEl = null; } if(alCerrarModal){ const f = alCerrarModal; alCerrarModal = null; f(); } }
 document.addEventListener('keydown', e => { if(e.key === 'Escape'){ if(document.getElementById('lightbox')) return; closeModal(); } });
 
 /* ================= arranque ================= */
@@ -9873,3 +10381,4 @@ setView('resumen');
 if(GH.on){ setGhStatus(ghDirty ? 'dirty' : (GH.syncedRev ? 'ok' : 'never')); syncPull(true); }
 window.addEventListener('online', () => { if(!GH.on) return; if(ghConflicto){ setGhStatus('conflict'); return; } setGhStatus('dirty'); if(ghDirty) syncPush(); else syncPull(true); });
 window.addEventListener('offline', () => { if(GH.on) setGhStatus('offline'); });
+excelArrancar();
