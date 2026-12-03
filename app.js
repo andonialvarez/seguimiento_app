@@ -9938,7 +9938,12 @@ function descargar(nombre, contenido, mime){
    se guarda en IndexedDB de este navegador; en el proyecto solo queda el nombre del archivo, para
    que los demás dispositivos sepan que está vinculado. */
 const EXCEL_COL_ID = 'ID';
+/* versión del formato escrito (va en las propiedades del libro): si cambia, el Excel se reescribe */
+const EXCEL_FORMATO = 'raildesign-excel-2';
 const EXCEL_POLL_MS = 5000;
+/* abierta como archivo (file://): el navegador no deja pedir permiso de escritura sobre el Excel */
+const excelPaginaLocal = () => location.protocol === 'file:';
+const EXCEL_URL_WEB = 'https://andonialvarez.github.io/seguimiento_app/';
 const excelSoportado = () => typeof window.showOpenFilePicker === 'function' && typeof window.showSaveFilePicker === 'function';
 /* --- almacén del vínculo (IndexedDB, por dispositivo) --- */
 let _excelDb = null;
@@ -9971,6 +9976,7 @@ function excelReconectar(pid){
         el('p', {class:'hint'}, 'Elige el mismo archivo otra vez y se reconecta sin perder nada. Para que no lo pregunte en cada visita, cuando salga la pregunta de permiso elige «Permitir en cada visita».'),
         el('button', {type:'button', class:'btn red', onclick:() => excelVincular(pr, false)}, 'Elegir el archivo otra vez…')),
       null, null, 'Cerrar');
+    modalSoloCerrar();
   };
   if(!h || !h.requestPermission){ excelConfig(); return; }
   h.requestPermission({mode:'readwrite'}).then(p => {
@@ -10246,7 +10252,7 @@ async function excelSincronizar(pid, opts){
     catch(e){ excelSetEstado(pid, 'falta', 'No se puede leer «' + EXCEL_ARCH.nombre(v.handle) + '»: ' + (e.message || e.name) + '. ¿Se ha movido o renombrado? Si está en OneDrive, márcalo como «Mantener siempre en este dispositivo».'); return; }
     const wb = new ExcelJS.Workbook();
     if(leido.buf.byteLength){ try{ await wb.xlsx.load(leido.buf); }catch(e){ excelSetEstado(pid, 'error', 'El archivo no se puede leer como Excel (' + e.message + '). Si se estaba guardando, se reintenta solo.'); return; } }
-    const lect = excelSyncLeer(wb), geo = excelLeerGeometria(wb), baseLeida = excelBaseDe(wb);
+    const lect = excelSyncLeer(wb), geo = excelLeerGeometria(wb), baseLeida = excelBaseDe(wb), formatoLeido = wb.keywords || '';
     const plan = excelPlan(pid, lect, v.base);
     let res = null;
     const hayExcel = plan.cambios.size || plan.altas.length || plan.bajas.length || plan.conflictos.length;
@@ -10278,10 +10284,12 @@ async function excelSincronizar(pid, opts){
     wb.worksheets.filter(ws => propias.has(ws.name)).forEach(ws => wb.removeWorksheet(ws.id));
     try{ excelLlenarLibro(wb, {conId:true, orden}); } finally { state.proyectoActivo = prevAct; }
     if(!wb.creator) wb.creator = 'Raildesign';
+    wb.keywords = EXCEL_FORMATO;
     const buf = await wb.xlsx.writeBuffer();
     const nuevo = new ExcelJS.Workbook(); await nuevo.xlsx.load(buf);
     const baseNueva = excelBaseDe(nuevo);
-    const iguales = !!leido.buf.byteLength && JSON.stringify(baseLeida) === JSON.stringify(baseNueva) && !lect.filas.some(f => !f.id);
+    /* un Excel escrito con un formato anterior (p. ej. desplegables que Excel «reparaba») se reescribe aunque los datos coincidan */
+    const iguales = !!leido.buf.byteLength && formatoLeido === EXCEL_FORMATO && JSON.stringify(baseLeida) === JSON.stringify(baseNueva) && !lect.filas.some(f => !f.id);
     const guardarBase = async () => { v.base = Object.assign(baseNueva, {altasPend:{}}); v.huella = excelHuellaApp(pid); v.pendiente = false; v.firma = await EXCEL_ARCH.firma(v.handle); v.ultima = Date.now(); await excelGuardarVinculo(pid, v); };
     if(iguales && !opts.forzar){ await guardarBase(); excelSetEstado(pid, 'ok', excelResumen(res)); if(res) render(); return; }
     /* justo antes de escribir: si el Excel se ha guardado mientras tanto, no se pisa (se vuelve a leer en la siguiente vuelta) */
@@ -10324,7 +10332,7 @@ async function excelTick(){
   } catch(e){ /* el siguiente sondeo lo vuelve a intentar */ }
 }
 function excelArrancar(){
-  if(excelTimer || !excelSoportado()) return;
+  if(excelTimer || !excelSoportado() || excelPaginaLocal()) return;
   excelTimer = setInterval(excelTick, EXCEL_POLL_MS);
   /* al volver de Excel a la pestaña, sin esperar al siguiente sondeo */
   window.addEventListener('focus', () => setTimeout(excelTick, 300));
@@ -10336,10 +10344,15 @@ async function excelConfig(){
   const pr = proyActivo(); if(!pr) return;
   const body = el('div', null);
   const pie = [];
+  if(excelPaginaLocal()){
+    body.appendChild(el('p', {style:'margin-top:0'}, 'La app está abierta como archivo del ordenador (' + location.href.slice(0, 60) + '…). Así Chrome y Edge no dejan dar permiso de escritura a un Excel, y la sincronización no puede funcionar.'));
+    body.appendChild(el('p', null, 'Ábrela desde la web: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Con la sincronización de GitHub tiene los mismos datos. El vínculo con el Excel se hace una vez allí.'));
+    openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar(); return;
+  }
   if(!excelSoportado()){
     body.appendChild(el('p', null, 'Este navegador no permite trabajar con un archivo del ordenador. Usa Chrome o Edge en el PC.'));
     body.appendChild(el('p', {class:'hint'}, 'En el móvil se sigue trabajando como siempre: lo que cambies llega al Excel cuando abras la app en el PC donde está vinculado.'));
-    openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); return;
+    openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar(); return;
   }
   const bloq = excelBloqueo(pr);
   const v = await excelVinculo(pr.id).catch(() => null);
@@ -10354,7 +10367,7 @@ async function excelConfig(){
     body.appendChild(el('div', {class:'field'}, el('span', {class:'flab'}, 'Excel vinculado en este equipo'), el('div', null, el('b', null, EXCEL_ARCH.nombre(v.handle)))));
     body.appendChild(el('p', {class:'hint'}, 'Última sincronización: ' + (v.ultima ? new Date(v.ultima).toLocaleString('es-ES') : 'todavía no') + (est.msg ? ' · ' + est.msg : '')));
     body.appendChild(el('div', {class:'chips'},
-      btn('Sincronizar ahora', async () => { closeModal(); delete excelPausa[pr.id]; await excelSincronizar(pr.id, {interactivo:true}); }, 'red'),
+      btn('Sincronizar ahora', async () => { closeModal(); delete excelPausa[pr.id]; await excelSincronizar(pr.id, {interactivo:true, forzar:true}); }, 'red'),
       btn('Cambiar de archivo…', () => excelVincular(pr, false)),
       btn('Desvincular', async () => {
         if(!confirm('¿Dejar de sincronizar «' + pr.nombre + '» con «' + EXCEL_ARCH.nombre(v.handle) + '»? El Excel y los datos de la app no se borran.')) return;
@@ -10367,7 +10380,7 @@ async function excelConfig(){
       btn('Vincular Excel existente…', () => excelVincular(pr, false))));
     body.appendChild(el('p', {class:'hint'}, '«Crear» escribe un Excel con los datos actuales del proyecto. «Vincular» usa uno que ya tengas: si ya tiene la columna ID se emparejan las filas por ella; si no, se importa una vez como con «Importar Excel» (por tipo, código y estación) y después se le añade la columna ID.'));
   }
-  openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar');
+  openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar();
 }
 function excelPermisoConBoton(h){
   return new Promise(resolve => {
@@ -10381,6 +10394,7 @@ function excelPermisoConBoton(h){
           hh.requestPermission({mode:'readwrite'}).then(p => { hecho = true; closeModal(); resolve(p); }).catch(() => { hecho = true; closeModal(); resolve('denied'); });
         }}, 'Dar permiso')),
       null, null, 'Cancelar');
+    modalSoloCerrar();
     alCerrarModal = () => { if(!hecho) resolve('denied'); };
   });
 }
@@ -10441,6 +10455,8 @@ function openModal(titulo, bodyNode, onSave, onDelete, txtGuardar){
   );
   document.body.appendChild(modalEl);
 }
+/* ventanas solo informativas: un único botón (el de abajo a la derecha), sin el «Cancelar» de serie */
+function modalSoloCerrar(){ if(!modalEl) return; modalEl.querySelectorAll('.modal-f .btn:not(.red)').forEach(b => b.remove()); }
 function closeModal(){ if(modalEl){ modalEl.remove(); modalEl = null; } if(alCerrarModal){ const f = alCerrarModal; alCerrarModal = null; f(); } }
 document.addEventListener('keydown', e => { if(e.key === 'Escape'){ if(document.getElementById('lightbox')) return; closeModal(); } });
 
