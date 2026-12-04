@@ -4,6 +4,17 @@
    Comprobar tipos antes de publicar:  npx tsc --noEmit   (config: jsconfig.json) */
 "use strict";
 
+/* ================= almacenamiento de esta versión ================= */
+/* Esta versión (OneDrive) vive en la misma web que la anterior (andonialvarez.github.io), y el navegador
+   comparte localStorage e IndexedDB entre las dos. Para que se puedan probar a la vez sin pisarse, todo
+   lo que guarda esta versión lleva el prefijo «od:» y sus bases de datos «via-od-…». */
+const LS_PREFIJO = 'od:';
+const LS = {
+  getItem: k => localStorage.getItem(LS_PREFIJO + k),
+  setItem: (k, v) => localStorage.setItem(LS_PREFIJO + k, v),
+  removeItem: k => localStorage.removeItem(LS_PREFIJO + k)
+};
+
 /* ================= utilidades ================= */
 const uid = () => (crypto.randomUUID ? crypto.randomUUID() : 'id-' + Math.random().toString(36).slice(2) + Date.now().toString(36));
 /* fecha más antigua que se admite en cualquier campo de fecha (calendario, a mano o desde Excel) */
@@ -503,14 +514,14 @@ function migrar(){
 }
 function load(){
   let raw = null;
-  try{ raw = localStorage.getItem(KEY); state = raw ? JSON.parse(raw) : semilla(); }
+  try{ raw = LS.getItem(KEY); state = raw ? JSON.parse(raw) : semilla(); }
   catch(e){
     /* Lo guardado no se entiende (JSON roto). Antes se cambiaba por un proyecto vacío y el
        arranque lo grababa encima: se perdía el original. Se aparta una copia (o se descarga si no
        cabe) para poder recuperarlo, y se avisa. */
     let copia = '';
     if(raw){
-      try{ localStorage.setItem(KEY + '-corrupto', raw); copia = 'Se ha guardado una copia en este navegador (clave «' + KEY + '-corrupto»).'; }
+      try{ LS.setItem(KEY + '-corrupto', raw); copia = 'Se ha guardado una copia en este navegador (clave «' + KEY + '-corrupto»).'; }
       catch(e2){ try{ descargar('via-datos-ilegibles_' + new Date().toISOString().slice(0, 10) + '.json', raw, 'application/json'); copia = 'Se ha descargado una copia del texto original.'; }catch(e3){} }
     }
     alert('Los datos guardados en este navegador no se pueden leer (' + e.message + '). La app arranca con un proyecto vacío. ' + copia);
@@ -519,7 +530,7 @@ function load(){
   migrar();
 }
 /* devuelve si se ha podido guardar: con la cuota llena, el estado sigue solo en memoria */
-function persist(s){ try{ localStorage.setItem(KEY, s); return true; }catch(e){ alert('No se pudo guardar: ' + e.message + '\nLos cambios están solo en memoria: exporta el proyecto (Ajustes → Exportar JSON) antes de cerrar.'); return false; } }
+function persist(s){ try{ LS.setItem(KEY, s); return true; }catch(e){ alert('No se pudo guardar: ' + e.message + '\nLos cambios están solo en memoria: exporta el proyecto (Ajustes → Exportar JSON) antes de cerrar.'); return false; } }
 function save(){
   const snap = JSON.stringify(state);
   if(ultimoSnap !== null && ultimoSnap !== snap){ undoStack.push(ultimoSnap); if(undoStack.length > 60) undoStack.shift(); redoStack = []; }
@@ -539,39 +550,241 @@ function adoptarEstado(data){
   return persist(ultimoSnap);
 }
 
-/* ================= sincronización con GitHub ================= */
+/* ================= sincronización: OneDrive o GitHub ================= */
+/* Cada persona guarda sus datos en SU nube: su OneDrive (entra con su cuenta de Microsoft; es la opción
+   normal y la que sirve para cualquiera) o, como alternativa, un repositorio de GitHub con su propio token.
+   La lógica de sincronización (revisiones, conflictos, fotos, documentos, archivo) es la misma que antes
+   para las dos: solo cambia cómo se lee y se escribe cada archivo (nubeLeer / nubeExiste / nubeEscribir).
+   Los archivos son los mismos en las dos: proyecto.json, fotos/, documentos/ y archivo/. */
+const NUBE = {
+  /** @returns {string} */
+  get tipo(){ return LS.getItem('vs-nube') === 'github' ? 'github' : 'onedrive'; },
+  set tipo(v){ LS.setItem('vs-nube', v === 'github' ? 'github' : 'onedrive'); }
+};
+const nubeEsOD = () => NUBE.tipo === 'onedrive';
+const nubeNombre = () => nubeEsOD() ? 'OneDrive' : 'GitHub';
+/* «en tu OneDrive (carpeta …)» / «en el repositorio de datos (…)»: para los textos */
+const nubeEnDonde = () => nubeEsOD() ? 'en tu OneDrive (carpeta ' + OD.carpeta + ')' : 'en el repositorio de datos (' + GH.repo + ')';
+const errLogin = msg => Object.assign(new Error(msg), {login:true});
+async function errNube(quien, r){ return new Error(quien + ' ' + r.status + ' ' + (await r.text().catch(() => '')).slice(0, 160)); }
+
+/* --- OneDrive: inicio de sesión con la cuenta de Microsoft (MSAL) y Microsoft Graph --- */
+/* La app registrada por IT se identifica con un ID de cliente y un ID de inquilino (config.js). No son
+   secretos: no dan acceso a nada sin que cada persona entre con su cuenta. Para probar otra app sin tocar
+   config.js se pueden poner en Ajustes → Sincronización → Opciones avanzadas (solo en ese dispositivo). */
+const OD_CFG = Object.assign({clientId:'', tenantId:'organizations', carpeta:'Seguimiento_obra'},
+  (/** @type {any} */ (window).VIA_CONFIG || {}).onedrive || {});
+const OD_SCOPES = ['Files.ReadWrite', 'User.Read'];
+const OD_GRAPH = 'https://graph.microsoft.com/v1.0';
+const MSAL = () => /** @type {any} */ (window).msal;
+const odLimpiarCarpeta = v => String(v || '').split(/[\\/]+/).map(s => s.trim().replace(/[:*?"<>|#%]/g, '')).filter(s => s && s !== '.' && s !== '..').join('/');
+const OD = {
+  /** @type {any} */ msal: null,
+  /** @type {any} */ cuenta: null,
+  error: '',
+  get clientId(){ return LS.getItem('vs-od-client') || OD_CFG.clientId || ''; },
+  get tenantId(){ return LS.getItem('vs-od-tenant') || OD_CFG.tenantId || 'organizations'; },
+  get carpeta(){ return odLimpiarCarpeta(LS.getItem('vs-od-carpeta') || OD_CFG.carpeta) || 'Seguimiento_obra'; },
+  set carpeta(v){ const c = odLimpiarCarpeta(v); c && c !== odLimpiarCarpeta(OD_CFG.carpeta) ? LS.setItem('vs-od-carpeta', c) : LS.removeItem('vs-od-carpeta'); },
+  configurado(){ return !!this.clientId; },
+  listo(){ return !!(this.msal && this.cuenta); },
+  usuario(){ return this.cuenta ? (this.cuenta.username || this.cuenta.name || '') : ''; },
+  /* la dirección de la app sin «index.html»: es la que IT registra como URI de redirección */
+  redirectUri(){ return location.origin + location.pathname.replace(/[^/]*$/, ''); },
+  /* al arrancar: prepara MSAL y recoge la vuelta del inicio de sesión (si se viene de él) */
+  async iniciar(){
+    if(this.msal || !this.configurado()) return;
+    const m = MSAL();
+    if(!m){ this.error = 'no se ha podido cargar el inicio de sesión de Microsoft (¿sin conexión?)'; return; }
+    try{
+      const pca = new m.PublicClientApplication({
+        auth:{clientId:this.clientId, authority:'https://login.microsoftonline.com/' + this.tenantId, redirectUri:this.redirectUri(), navigateToLoginRequestUrl:false},
+        cache:{cacheLocation:'localStorage'}
+      });
+      await pca.initialize();
+      this.msal = pca;
+    }catch(e){ this.error = (e && e.message) || String(e); console.warn('OneDrive:', e); return; }
+    let r = null;
+    try{ r = await this.msal.handleRedirectPromise(); }
+    catch(e){ this.error = 'no se completó el inicio de sesión: ' + ((e && (e.errorMessage || e.message)) || e); console.warn('OneDrive:', e); }
+    const cuenta = (r && r.account) || this.msal.getActiveAccount() || this.msal.getAllAccounts()[0] || null;
+    if(cuenta) this.msal.setActiveAccount(cuenta);
+    this.cuenta = cuenta;
+    if(cuenta) this.error = '';
+  },
+  /* sale de la página hacia Microsoft y vuelve a la app ya con la sesión iniciada */
+  async entrar(){
+    await this.iniciar();
+    if(!this.msal) throw new Error(this.error || 'falta el ID de la app de Microsoft (config.js)');
+    LS.setItem('vs-od-abrir-ajustes', '1');   /* al volver se reabre Ajustes → Sincronización */
+    await this.msal.loginRedirect({scopes:OD_SCOPES, prompt:'select_account', redirectUri:this.redirectUri()});
+  },
+  /* cierra la sesión solo en este dispositivo (no en Microsoft ni en otros equipos) */
+  async salir(){
+    if(this.msal && this.cuenta){ try{ await this.msal.clearCache({account:this.cuenta}); }catch(e){ console.warn(e); } }
+    if(this.msal) this.msal.setActiveAccount(null);
+    this.cuenta = null;
+  },
+  async token(forzar){
+    if(!this.listo()) throw errLogin('no has entrado con tu cuenta de Microsoft');
+    try{ return (await this.msal.acquireTokenSilent({scopes:OD_SCOPES, account:this.cuenta, forceRefresh:!!forzar})).accessToken; }
+    catch(e){
+      const m = MSAL(), cod = String((e && (e.errorCode || e.message)) || '');
+      if((m && m.InteractionRequiredAuthError && e instanceof m.InteractionRequiredAuthError) || /interaction_required|login_required|consent_required|no_tokens_found|no_account/i.test(cod))
+        throw errLogin('la sesión de Microsoft ha caducado: vuelve a entrar (Ajustes → Sincronización)');
+      throw e;
+    }
+  }
+};
+/* llamada a Graph con el token; reintenta si Microsoft pide esperar (429/503) o el token ya no vale (401) */
+async function odFetch(url, opts, sinToken){
+  for(let intento = 0; ; intento++){
+    const o = Object.assign({cache:'no-store'}, opts || {});
+    o.headers = Object.assign({}, (opts && opts.headers) || {});
+    if(!sinToken) o.headers['Authorization'] = 'Bearer ' + await OD.token(intento > 0);
+    const r = await fetch(url, o);
+    if((r.status === 429 || r.status === 503 || r.status === 504) && intento < 3){
+      await new Promise(ok => setTimeout(ok, Math.min(+(r.headers.get('Retry-After') || 2) || 2, 20) * 1000)); continue;
+    }
+    if(r.status === 401 && !sinToken && intento < 1) continue;
+    return r;
+  }
+}
+/* «fotos/abc.jpg» → la ruta dentro de la carpeta de datos, cada trozo codificado para la URL */
+const odRuta = ruta => (OD.carpeta + '/' + ruta).split('/').filter(Boolean).map(encodeURIComponent).join('/');
+const odItem = ruta => OD_GRAPH + '/me/drive/root:/' + odRuta(ruta) + ':';
+const OD_SIMPLE_MAX = 4 * 1024 * 1024, OD_TROZO = 10 * 320 * 1024;   /* los trozos, múltiplos de 320 KB */
+/* hasta 4 MB se sube de una vez; por encima (PDF de planos, un proyecto.json grande), por trozos */
+async function odSubir(ruta, blob, conflicto, cab){
+  if(blob.size <= OD_SIMPLE_MAX)
+    return odFetch(odItem(ruta) + '/content?@microsoft.graph.conflictBehavior=' + conflicto,
+      {method:'PUT', headers:Object.assign({'Content-Type':blob.type || 'application/octet-stream'}, cab), body:blob});
+  const s = await odFetch(odItem(ruta) + '/createUploadSession', {method:'POST',
+    headers:Object.assign({'Content-Type':'application/json'}, cab), body:JSON.stringify({item:{'@microsoft.graph.conflictBehavior':conflicto}})});
+  if(!s.ok) return s;
+  const url = (await s.json()).uploadUrl;
+  let r = s;
+  for(let ini = 0; ini < blob.size; ini += OD_TROZO){
+    const fin = Math.min(ini + OD_TROZO, blob.size);
+    r = await odFetch(url, {method:'PUT', headers:{'Content-Range':'bytes ' + ini + '-' + (fin - 1) + '/' + blob.size}, body:blob.slice(ini, fin)}, true);
+    if(!r.ok){ fetch(url, {method:'DELETE'}).catch(() => {}); return r; }
+  }
+  return r;
+}
+/* crea la carpeta de datos y sus subcarpetas si aún no existen */
+async function odCrearCarpetas(ruta){
+  const partes = (OD.carpeta + '/' + ruta).split('/').filter(Boolean); partes.pop();
+  let padre = '';
+  for(const p of partes){
+    const r = await odFetch(OD_GRAPH + '/me/drive/root' + (padre ? ':/' + padre + ':' : '') + '/children', {method:'POST',
+      headers:{'Content-Type':'application/json'}, body:JSON.stringify({name:p, folder:{}, '@microsoft.graph.conflictBehavior':'fail'})});
+    if(!r.ok && r.status !== 409) throw await errNube('OneDrive (carpeta «' + p + '»)', r);
+    padre += (padre ? '/' : '') + encodeURIComponent(p);
+  }
+}
+/* leer devuelve {contenido, version} o null si no existe. como: 'texto' | 'b64' | 'blob'.
+   escribir devuelve {ok, version} o {conflicto:true} si la nube ha cambiado (version) o el archivo ya
+   existía (soloCrear). La versión es el eTag de OneDrive o el SHA de GitHub: es lo que evita pisar
+   lo que otro dispositivo haya subido entretanto. */
+const NUBE_OD = {
+  async leer(ruta, como, mime){
+    const r = await odFetch(odItem(ruta));
+    if(r.status === 404) return null;
+    if(!r.ok) throw await errNube('OneDrive', r);
+    const j = await r.json();
+    const url = j['@microsoft.graph.downloadUrl'];
+    const c = url ? await fetch(url, {cache:'no-store'}) : await odFetch(odItem(ruta) + '/content');
+    if(!c.ok) throw await errNube('OneDrive (descarga)', c);
+    const blob = await c.blob();
+    const contenido = como === 'texto' ? await blob.text() : como === 'b64' ? await blobB64(blob) : (mime ? new Blob([blob], {type:mime}) : blob);
+    return {contenido, version:j.eTag, tam:j.size};
+  },
+  async existe(ruta){
+    const r = await odFetch(odItem(ruta) + '?$select=id');
+    if(r.status === 404) return false;
+    if(!r.ok) throw await errNube('OneDrive', r);
+    return true;
+  },
+  async escribir(ruta, contenido, o){
+    const blob = typeof contenido === 'string' ? new Blob([contenido], {type:o.mime || 'application/json'}) : contenido;
+    const conflicto = o.soloCrear ? 'fail' : 'replace', cab = o.version ? {'If-Match':o.version} : {};
+    let r = await odSubir(ruta, blob, conflicto, cab);
+    if(r.status === 404 && o.version) return {ok:false, conflicto:true};   /* lo han borrado en la nube */
+    if(r.status === 404){ await odCrearCarpetas(ruta); r = await odSubir(ruta, blob, conflicto, cab); }
+    if(r.status === 409 || r.status === 412) return {ok:false, conflicto:true};
+    if(!r.ok) throw await errNube('OneDrive', r);
+    return {ok:true, version:(await r.json()).eTag};
+  }
+};
+const NUBE_GH = {
+  async leer(ruta, como, mime){
+    const r = await ghApi('/contents/' + ruta + '?ref=' + encodeURIComponent(GH.branch) + '&t=' + Date.now());
+    if(r.status === 404) return null;
+    if(!r.ok) throw await errNube('GitHub', r);
+    const j = await r.json();
+    const b64 = String(await ghContenidoB64(j)).replace(/\s/g, '');
+    return {contenido:como === 'texto' ? b64DecUtf8(b64) : como === 'b64' ? b64 : b64Blob(b64, mime), version:j.sha, tam:j.size};
+  },
+  async existe(ruta){
+    const r = await ghApi('/contents/' + ruta + '?ref=' + encodeURIComponent(GH.branch));
+    if(r.status === 404) return false;
+    if(!r.ok) throw await errNube('GitHub', r);
+    return true;
+  },
+  async escribir(ruta, contenido, o){
+    const body = {message:o.mensaje || ruta, content:typeof contenido === 'string' ? b64EncUtf8(contenido) : await blobB64(contenido), branch:GH.branch};
+    if(o.version) body.sha = o.version;
+    else if(!o.soloCrear){   /* sobrescribir: GitHub pide el SHA de lo que hay */
+      const chk = await ghApi('/contents/' + ruta + '?ref=' + encodeURIComponent(GH.branch) + '&t=' + Date.now());
+      if(chk.status === 200) body.sha = (await chk.json()).sha;
+    }
+    const put = await ghApi('/contents/' + ruta, {method:'PUT', body:JSON.stringify(body)});
+    if(put.status === 409 || put.status === 422) return {ok:false, conflicto:true};
+    if(!put.ok) throw await errNube('GitHub', put);
+    return {ok:true, version:(await put.json()).content.sha};
+  }
+};
+const nube = () => nubeEsOD() ? NUBE_OD : NUBE_GH;
+const nubeLeer = (ruta, como, mime) => nube().leer(ruta, como, mime);
+const nubeExiste = ruta => nube().existe(ruta);
+const nubeEscribir = (ruta, contenido, o) => nube().escribir(ruta, contenido, o || {});
+
+/* estado de la sincronización con el destino actual (OneDrive o GitHub) */
 const GH = {
-  get token(){ return localStorage.getItem('vs-gh-token') || ''; },
-  set token(v){ v ? localStorage.setItem('vs-gh-token', v.trim()) : localStorage.removeItem('vs-gh-token'); },
-  get repo(){ return localStorage.getItem('vs-gh-repo') || 'andonialvarez/Seguimiento_obra'; },
-  set repo(v){ localStorage.setItem('vs-gh-repo', (v || '').trim() || 'andonialvarez/Seguimiento_obra'); },
-  get branch(){ return localStorage.getItem('vs-gh-branch') || 'main'; },
-  set branch(v){ localStorage.setItem('vs-gh-branch', (v || '').trim() || 'main'); },
-  get sha(){ return localStorage.getItem('vs-gh-sha') || ''; },
-  set sha(v){ v ? localStorage.setItem('vs-gh-sha', v) : localStorage.removeItem('vs-gh-sha'); },
-  get syncedRev(){ return +localStorage.getItem('vs-gh-rev') || 0; },
-  set syncedRev(v){ localStorage.setItem('vs-gh-rev', String(v || 0)); },
-  get lastSync(){ return +localStorage.getItem('vs-gh-last') || 0; },
-  set lastSync(v){ localStorage.setItem('vs-gh-last', String(v || 0)); },
-  get on(){ return !!this.token; }
+  get token(){ return LS.getItem('vs-gh-token') || ''; },
+  set token(v){ v ? LS.setItem('vs-gh-token', v.trim()) : LS.removeItem('vs-gh-token'); },
+  get repo(){ return LS.getItem('vs-gh-repo') || ''; },
+  set repo(v){ (v || '').trim() ? LS.setItem('vs-gh-repo', v.trim()) : LS.removeItem('vs-gh-repo'); },
+  get branch(){ return LS.getItem('vs-gh-branch') || 'main'; },
+  set branch(v){ LS.setItem('vs-gh-branch', (v || '').trim() || 'main'); },
+  get sha(){ return LS.getItem('vs-gh-sha') || ''; },   /* versión de proyecto.json: SHA en GitHub, eTag en OneDrive */
+  set sha(v){ v ? LS.setItem('vs-gh-sha', v) : LS.removeItem('vs-gh-sha'); },
+  get syncedRev(){ return +LS.getItem('vs-gh-rev') || 0; },
+  set syncedRev(v){ LS.setItem('vs-gh-rev', String(v || 0)); },
+  get lastSync(){ return +LS.getItem('vs-gh-last') || 0; },
+  set lastSync(v){ LS.setItem('vs-gh-last', String(v || 0)); },
+  get on(){ return nubeEsOD() ? OD.listo() : !!(this.token && this.repo); }
 };
 /* ghDirty se guarda en el dispositivo: si se recarga con cambios sin subir, la primera bajada no
    los pisa (salta el conflicto). ghGen cuenta los cambios locales para saber si hubo alguno
    mientras se subía o bajaba. ghConflicto bloquea las subidas automáticas hasta que se elija. */
-let ghDirty = localStorage.getItem('vs-gh-dirty') === '1', ghStatus = 'off', ghBusy = false, ghPushTimer = null, ghGen = 0, ghConflicto = false;
-function ghSetDirty(v){ ghDirty = v; try{ v ? localStorage.setItem('vs-gh-dirty', '1') : localStorage.removeItem('vs-gh-dirty'); }catch(e){} }
+let ghDirty = LS.getItem('vs-gh-dirty') === '1', ghStatus = 'off', ghBusy = false, ghPushTimer = null, ghGen = 0, ghConflicto = false;
+function ghSetDirty(v){ ghDirty = v; try{ v ? LS.setItem('vs-gh-dirty', '1') : LS.removeItem('vs-gh-dirty'); }catch(e){} }
 function ghProgramarPush(ms){ clearTimeout(ghPushTimer); ghPushTimer = setTimeout(() => syncPush(), ms || 3500); }
 function ghCambio(){
   if(typeof GH === 'undefined' || !GH.on) return;
   ghGen++; ghSetDirty(true);
   if(ghConflicto) return;   /* con un conflicto pendiente no se sube nada hasta que se elija */
+  if(ghStatus === 'login') return;   /* sin sesión no se puede subir: queda marcado y sube al volver a entrar */
   setGhStatus('dirty'); ghProgramarPush();
 }
 function ghEntrarConflicto(res, silent){
   ghConflicto = true; clearTimeout(ghPushTimer); setGhStatus('conflict');
   if(!silent) mostrarConflicto(res);
 }
-function ghDevice(){ let d = localStorage.getItem('vs-gh-dev'); if(!d){ d = Math.random().toString(36).slice(2, 7); localStorage.setItem('vs-gh-dev', d); } return d; }
+/* estado tras un fallo: sin sesión de Microsoft, sin conexión o error */
+function ghEstadoError(e){ setGhStatus(e && e.login ? 'login' : navigator.onLine ? 'error' : 'offline'); }
+function ghDevice(){ let d = LS.getItem('vs-gh-dev'); if(!d){ d = Math.random().toString(36).slice(2, 7); LS.setItem('vs-gh-dev', d); } return d; }
 function setGhStatus(s){ ghStatus = s; const tr = document.getElementById('topright'); if(tr) renderTopRight(); }
 function b64EncUtf8(str){ return btoa(unescape(encodeURIComponent(str))); }
 function b64DecUtf8(b64){ const bin = atob(String(b64).replace(/\s/g, '')), u = new Uint8Array(bin.length); for(let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new TextDecoder().decode(u); }
@@ -594,7 +807,8 @@ async function ghApi(path, opts, cfg){
     headers: { 'Authorization': 'Bearer ' + c.token, 'Accept': 'application/vnd.github+json', 'X-GitHub-Api-Version': '2022-11-28' }
   }, opts || {}));
 }
-const ghDestino = () => GH.repo + '@' + GH.branch;
+/* a dónde se sincroniza: si cambia (otra cuenta, carpeta, repositorio o rama), lo sincronizado no vale */
+const ghDestino = () => nubeEsOD() ? 'onedrive:' + OD.usuario() + ':' + OD.carpeta : GH.repo + '@' + GH.branch;
 /* contenido en base64 de una respuesta de /contents. Por encima de 1 MB GitHub NO lo incluye
    (content vacío, encoding "none"): entonces se pide el blob por su sha, que llega hasta 100 MB */
 async function ghContenidoB64(j){
@@ -605,19 +819,14 @@ async function ghContenidoB64(j){
   return b.content || '';
 }
 async function ghGetJson(){
-  const r = await ghApi('/contents/proyecto.json?ref=' + encodeURIComponent(GH.branch) + '&t=' + Date.now());
-  if(r.status === 404) return { missing: true };
-  if(!r.ok) throw new Error('GitHub ' + r.status + ' ' + (await r.text()).slice(0, 160));
-  const j = await r.json();
-  const txt = b64DecUtf8(await ghContenidoB64(j));
-  if(!txt.trim()) throw new Error('proyecto.json ha llegado vacío (' + (j.size || 0) + ' bytes en GitHub)');
-  return { data: JSON.parse(txt), sha: j.sha };
+  const r = await nubeLeer('proyecto.json', 'texto');
+  if(!r) return { missing: true };
+  if(!r.contenido.trim()) throw new Error('proyecto.json ha llegado vacío (' + (r.tam || 0) + ' bytes en ' + nubeNombre() + ')');
+  return { data: JSON.parse(r.contenido), sha: r.version };
 }
 async function ghFetchFoto(id){
-  const r = await ghApi('/contents/fotos/' + id + '.jpg?ref=' + encodeURIComponent(GH.branch));
-  if(!r.ok) return null;
-  const j = await r.json();
-  return 'data:image/jpeg;base64,' + String(await ghContenidoB64(j)).replace(/\s/g, '');
+  const r = await nubeLeer('fotos/' + id + '.jpg', 'b64');
+  return r ? 'data:image/jpeg;base64,' + String(r.contenido).replace(/\s/g, '') : null;
 }
 async function ghRehidratarFotos(obj){
   const ids = new Set();
@@ -633,7 +842,7 @@ async function syncPull(silent){
   const gen0 = ghGen, dest = ghDestino();
   try{
     const res = await ghGetJson();
-    if(dest !== ghDestino()){ ghBusy = false; return; }   /* se cambió de repositorio mientras tanto */
+    if(dest !== ghDestino()){ ghBusy = false; return; }   /* se cambió de destino mientras tanto */
     if(res.missing){ setGhStatus(localTieneDatos() ? 'dirty' : 'never'); ghBusy = false; return; }
     const remoteRev = +(res.data.__rev || 0);
     if(remoteRev && remoteRev === GH.syncedRev){
@@ -643,7 +852,7 @@ async function syncPull(silent){
       else setGhStatus('ok');
       return;
     }
-    /* el SHA remoto NO se adopta si hay conflicto: con él, la siguiente subida automática
+    /* la versión remota NO se adopta si hay conflicto: con ella, la siguiente subida automática
        sobrescribiría la nube sin que nadie lo eligiera */
     const primeraVez = GH.syncedRev === 0;
     if((ghDirty || ghConflicto || (primeraVez && localTieneDatos())) && remoteRev !== GH.syncedRev){
@@ -662,22 +871,27 @@ async function syncPull(silent){
     ghSetDirty(false); ghConflicto = false;
     setGhStatus(ok ? 'ok' : 'error'); render();
   }catch(e){
-    setGhStatus(navigator.onLine ? 'error' : 'offline');
+    ghEstadoError(e);
     if(!silent) alert('No se pudo sincronizar (bajar): ' + e.message);
   }
   ghBusy = false;
 }
+/* fotos ya comprobadas en la nube en esta sesión (por destino): no se vuelve a preguntar por ellas
+   en cada subida, que en el móvil son muchas peticiones */
+const fotosEnNube = new Set();
 /* cambia en obj las fotos (data:image…) por «##foto:id» y sube a fotos/ las que aún no estén */
 async function ghSubirFotos(obj){
-  const fotos = {};
+  const fotos = {}, dest = ghDestino();
   walkStrings(obj, s => { if(/^data:image\//.test(s)){ const id = fotoId(s); fotos[id] = s; return '##foto:' + id; } return s; });
   for(const id in fotos){
-    const chk = await ghApi('/contents/fotos/' + id + '.jpg?ref=' + encodeURIComponent(GH.branch));
-    if(chk.status === 200) continue;
-    const b64 = fotos[id].replace(/^data:image\/[^;]+;base64,/, '');
-    const put = await ghApi('/contents/fotos/' + id + '.jpg', { method: 'PUT',
-      body: JSON.stringify({ message: 'foto ' + id, content: b64, branch: GH.branch }) });
-    if(!put.ok && put.status !== 422) throw new Error('foto ' + id + ': ' + put.status);
+    const ruta = 'fotos/' + id + '.jpg';
+    if(fotosEnNube.has(dest + '|' + id)) continue;
+    if(!(await nubeExiste(ruta))){
+      const mime = (/^data:([^;,]+)/.exec(fotos[id]) || [])[1] || 'image/jpeg';
+      const w = await nubeEscribir(ruta, b64Blob(fotos[id].replace(/^data:image\/[^;]+;base64,/, ''), mime), {soloCrear:true, mensaje:'foto ' + id});
+      if(!w.ok && !w.conflicto) throw new Error('foto ' + id);
+    }
+    fotosEnNube.add(dest + '|' + id);
   }
 }
 async function syncPush(){
@@ -692,23 +906,22 @@ async function syncPush(){
     await ghSubirDocsPendientes();
     const rev = Date.now();
     clone.__rev = rev; clone.__device = ghDevice();
-    const body = { message: 'sync ' + new Date(rev).toISOString().slice(0, 19).replace('T', ' '), content: b64EncUtf8(JSON.stringify(clone)), branch: GH.branch };
-    if(GH.sha) body.sha = GH.sha;
-    let put = await ghApi('/contents/proyecto.json', { method: 'PUT', body: JSON.stringify(body) });
-    if(put.status === 409 || put.status === 422){
+    const txt = JSON.stringify(clone), msg = 'sync ' + new Date(rev).toISOString().slice(0, 19).replace('T', ' ');
+    /* con versión conocida solo se escribe si la nube sigue en ella; sin versión, solo si no hay archivo */
+    let w = await nubeEscribir('proyecto.json', txt, GH.sha ? {version:GH.sha, mensaje:msg} : {soloCrear:true, mensaje:msg});
+    if(w.conflicto){
       const res = await ghGetJson();
-      if(res.missing){ delete body.sha; put = await ghApi('/contents/proyecto.json', { method: 'PUT', body: JSON.stringify(body) }); }
+      if(res.missing) w = await nubeEscribir('proyecto.json', txt, {soloCrear:true, mensaje:msg});
       else if(+(res.data.__rev || 0) !== GH.syncedRev){ ghBusy = false; ghEntrarConflicto(res, false); return; }
-      else { body.sha = res.sha; put = await ghApi('/contents/proyecto.json', { method: 'PUT', body: JSON.stringify(body) }); }
+      else w = await nubeEscribir('proyecto.json', txt, {version:res.sha, mensaje:msg});
     }
-    if(!put.ok) throw new Error('GitHub ' + put.status + ' ' + (await put.text()).slice(0, 160));
-    const pj = await put.json();
-    if(dest === ghDestino()){ GH.sha = pj.content.sha; GH.syncedRev = rev; GH.lastSync = Date.now(); }
+    if(!w.ok) throw new Error('la nube ha cambiado mientras se subía; se reintentará');
+    if(dest === ghDestino()){ GH.sha = w.version; GH.syncedRev = rev; GH.lastSync = Date.now(); }
     /* solo queda limpio si nadie ha tocado nada desde que se copió el estado; si no, otra subida */
     if(ghGen === gen0 && dest === ghDestino()){ ghSetDirty(false); setGhStatus('ok'); }
     else { setGhStatus('dirty'); ghProgramarPush(); }
   }catch(e){
-    setGhStatus(navigator.onLine ? 'error' : 'offline');
+    ghEstadoError(e);
     if(ghStatus === 'error') console.warn('sync push:', e);
   }
   ghBusy = false;
@@ -746,54 +959,133 @@ function mostrarConflicto(res){
   }
 }
 async function syncAhora(){
-  if(!GH.on){ alert('Primero configura el token en Ajustes → Sincronización.'); return; }
+  if(!GH.on){ configSync(); return; }
+  if(ghStatus === 'login'){
+    /* se reintenta: si la sesión sigue caducada, Ajustes ofrece volver a entrar */
+    try{ await OD.token(true); setGhStatus(ghDirty ? 'dirty' : 'never'); }catch(e){ configSync(); return; }
+  }
   await syncPull(false);
-  if(ghStatus === 'conflict') return;
+  if(ghStatus === 'conflict' || ghStatus === 'login') return;
   if(ghDirty || ghStatus === 'never' || ghStatus === 'dirty') await syncPush();
 }
+/* al cambiar de destino (OneDrive ↔ GitHub, otra cuenta, carpeta, repositorio o rama) lo sincronizado
+   con el anterior no vale para el nuevo: se empieza como primera sincronización, que pregunta antes
+   de pisar nada */
+function nubeReiniciarDestino(){
+  clearTimeout(ghPushTimer); GH.sha = ''; GH.syncedRev = 0; GH.lastSync = 0; ghConflicto = false;
+  setGhStatus(GH.on ? (localTieneDatos() ? 'dirty' : 'never') : 'off');
+}
+const GH_ESTADO_TXT = {
+  ok:'Sincronizado', dirty:'Cambios sin subir', never:'Aún no subido', busy:'Sincronizando…', login:'Hay que volver a entrar con la cuenta de Microsoft',
+  offline:'Sin conexión', error:'Error en la última sincronización', conflict:'Conflicto pendiente', off:'Desconectado'
+};
 function configSync(){
+  let tipo = NUBE.tipo;
+  const estado = el('div', {style:'margin-top:8px;font-size:12px;color:var(--tx2)'});
+  const ocupado = async (txt, fn) => { estado.textContent = txt; try{ await fn(t => { estado.textContent = t; }); }catch(e){ alert('No se pudo: ' + e.message); } estado.textContent = ''; };
+  const btn = (txt, fn, cls) => el('button', {type:'button', class:'btn sm' + (cls ? ' ' + cls : ''), onclick:fn}, txt);
+  const info = el('p', {class:'hint'}, 'Ahora: ' + (GH.on ? nubeNombre() + ' · ' : '') + (GH_ESTADO_TXT[ghStatus] || ghStatus)
+    + (GH.lastSync ? ' · última: ' + new Date(GH.lastSync).toLocaleString('es-ES') : ''));
+
+  /* --- OneDrive --- */
+  const inCarpeta = el('input', {value:OD.carpeta, placeholder:'Seguimiento_obra'});
+  const inCid = el('input', {value:LS.getItem('vs-od-client') || '', placeholder:OD_CFG.clientId || 'el que da IT (config.js)', autocomplete:'off'});
+  const inTid = el('input', {value:LS.getItem('vs-od-tenant') || '', placeholder:OD_CFG.tenantId || 'organizations', autocomplete:'off'});
+  const pOD = el('div', null,
+    el('p', {class:'hint', style:'margin-top:0'}, 'Los datos se guardan en tu OneDrive, en la carpeta que pongas abajo. Cada persona entra con su cuenta de Microsoft y solo ve lo suyo. En el móvil y en el PC, entra con la misma cuenta y verás lo mismo.'),
+    !OD.configurado() ? el('p', {style:'color:var(--amb);font-weight:600'}, 'Falta el ID de la app de Microsoft. Lo da IT al registrar la app: va en config.js (o, para probar en este dispositivo, en «Opciones avanzadas»).') : null,
+    OD.error ? el('p', {style:'color:var(--red)'}, 'Microsoft: ' + OD.error) : null,
+    OD.listo()
+      ? el('div', {class:'field'}, el('span', {class:'flab'}, 'Cuenta'), el('div', null, el('b', null, OD.usuario()), ' ',
+          btn('Cerrar sesión en este dispositivo', async () => {
+            if(!confirm('Se cerrará la sesión de ' + OD.usuario() + ' en este dispositivo (los datos de aquí se mantienen). ¿Seguir?')) return;
+            clearTimeout(ghPushTimer); await OD.salir(); if(nubeEsOD()) setGhStatus('off'); closeModal(); configSync();
+          }, 'ghost')))
+      : el('div', {style:'margin:10px 0'}, btn('Entrar con Microsoft', () => ocupado('Abriendo el inicio de sesión de Microsoft…', async () => {
+          OD.carpeta = inCarpeta.value; await OD.entrar(); }), 'red')),
+    el('div', {class:'field'}, el('span', {class:'flab'}, 'Carpeta de datos en tu OneDrive'), inCarpeta),
+    el('details', {style:'margin-top:6px'}, el('summary', {class:'hint', style:'cursor:pointer'}, 'Opciones avanzadas (solo para probar)'),
+      el('p', {class:'hint'}, 'Sustituyen a lo de config.js solo en este dispositivo. Déjalos en blanco para usar los de config.js. Dirección de la app que hay que registrar: ' + OD.redirectUri()),
+      el('div', {class:'cols2'},
+        el('div', {class:'field'}, el('span', {class:'flab'}, 'ID de aplicación (cliente)'), inCid),
+        el('div', {class:'field'}, el('span', {class:'flab'}, 'ID de directorio (inquilino)'), inTid))));
+
+  /* --- GitHub --- */
   const inTok = el('input', {type:'password', value:GH.token, placeholder:'github_pat_...', autocomplete:'off'});
   const inRepo = el('input', {value:GH.repo, placeholder:'usuario/repositorio'});
   const inBranch = el('input', {value:GH.branch, placeholder:'main'});
-  const estadoTxt = {
-    ok:'Sincronizado', dirty:'Cambios sin subir', never:'Aún no subido', busy:'Sincronizando…',
-    offline:'Sin conexión', error:'Error en la última sincronización', conflict:'Conflicto pendiente', off:'Desconectado'
-  }[ghStatus] || ghStatus;
-  const info = el('p', {class:'hint'},
-    'Estado: ' + estadoTxt + (GH.lastSync ? ' · última: ' + new Date(GH.lastSync).toLocaleString('es-ES') : ''));
-  openModal('Sincronización con GitHub',
-    el('div', null,
-      el('p', {class:'hint', style:'margin-top:0'}, 'Los datos se guardan en un archivo del repositorio. Cada dispositivo (móvil, PC) usa el mismo repo con su propio token. El token se queda solo en este dispositivo.'),
-      el('div', {class:'field'}, el('span', {class:'flab'}, 'Token de acceso (fine-grained, permiso Contents: Read and write)'), inTok),
-      el('div', {class:'cols2'},
-        el('div', {class:'field'}, el('span', {class:'flab'}, 'Repositorio'), inRepo),
-        el('div', {class:'field'}, el('span', {class:'flab'}, 'Rama'), inBranch)),
-      info,
-      el('div', {style:'display:flex;gap:8px;flex-wrap:wrap;margin-top:6px'},
-        el('button', {class:'btn sm', onclick:async () => {
-          /* se prueba con la configuración escrita, sin guardarla: cancelar deja la anterior */
-          const r = await ghComprobarRepo(cfgEscrita());
-          if(r.error) alert('No se pudo conectar: ' + r.error);
-          else alert('Conexión correcta con ' + cfgEscrita().repo + '.' + (r.privado ? '' : '\n\nATENCIÓN: el repositorio es PÚBLICO. Los datos, fotos y documentos quedarían a la vista de cualquiera.'));
-        }}, 'Probar conexión'),
-        el('button', {class:'btn sm', onclick:async () => {
-          if(!(await ghGuardarConfig(cfgEscrita()))) return;
-          closeModal(); await syncAhora();
-        }}, 'Guardar y sincronizar ahora'),
-        GH.on ? el('button', {class:'btn sm danger', onclick:() => {
-          if(!confirm('Se desconectará este dispositivo (los datos locales se mantienen). ¿Seguir?')) return;
-          clearTimeout(ghPushTimer);
-          GH.token = ''; GH.sha = ''; GH.syncedRev = 0; ghSetDirty(false); ghConflicto = false; setGhStatus('off'); closeModal();
-        }}, 'Desconectar este dispositivo') : null
-      )
-    ),
-    () => { ghGuardarConfig(cfgEscrita()).then(ok => { if(ok){ closeModal(); if(GH.on && ghStatus === 'off') setGhStatus(ghDirty ? 'dirty' : 'never'); } }); return false; }
-  );
-  function cfgEscrita(){ return {token:inTok.value.trim(), repo:inRepo.value.trim() || 'andonialvarez/Seguimiento_obra', branch:inBranch.value.trim() || 'main'}; }
+  const cfgEscrita = () => ({token:inTok.value.trim(), repo:inRepo.value.trim(), branch:inBranch.value.trim() || 'main'});
+  const pGH = el('div', null,
+    el('p', {class:'hint', style:'margin-top:0'}, 'Alternativa a OneDrive: los datos se guardan en un repositorio PRIVADO de GitHub de cada persona, con su propio token (que se queda solo en este dispositivo).'),
+    el('div', {class:'field'}, el('span', {class:'flab'}, 'Token de acceso (fine-grained, solo a ese repositorio, permiso Contents: Read and write)'), inTok),
+    el('div', {class:'cols2'},
+      el('div', {class:'field'}, el('span', {class:'flab'}, 'Repositorio'), inRepo),
+      el('div', {class:'field'}, el('span', {class:'flab'}, 'Rama'), inBranch)),
+    el('div', {style:'display:flex;gap:8px;flex-wrap:wrap;margin-top:6px'},
+      btn('Probar conexión', async () => {
+        /* se prueba con la configuración escrita, sin guardarla: cancelar deja la anterior */
+        const r = await ghComprobarRepo(cfgEscrita());
+        if(r.error) alert('No se pudo conectar: ' + r.error);
+        else alert('Conexión correcta con ' + cfgEscrita().repo + '.' + (r.privado ? '' : '\n\nATENCIÓN: el repositorio es PÚBLICO. Los datos, fotos y documentos quedarían a la vista de cualquiera.'));
+      }),
+      NUBE.tipo === 'github' && GH.on ? btn('Desconectar este dispositivo', () => {
+        if(!confirm('Se desconectará este dispositivo (los datos locales se mantienen). ¿Seguir?')) return;
+        clearTimeout(ghPushTimer); GH.token = ''; GH.sha = ''; GH.syncedRev = 0; ghSetDirty(false); ghConflicto = false; setGhStatus('off'); closeModal();
+      }, 'danger') : null),
+    /* paso de GitHub a OneDrive: los datos, las fotos, los documentos y lo archivado */
+    NUBE.tipo === 'github' && GH.on ? el('div', {style:'margin-top:14px;padding-top:10px;border-top:1px solid var(--line)'},
+      el('p', {class:'hint', style:'margin-top:0'}, OD.listo()
+        ? 'Pasar todo lo de este repositorio a tu OneDrive (' + OD.usuario() + ', carpeta ' + OD.carpeta + '). El repositorio no se toca.'
+        : 'Para pasar los datos a OneDrive, entra antes con Microsoft en la pestaña OneDrive.'),
+      OD.listo() ? btn('Pasar mis datos de GitHub a OneDrive', () => ocupado('Preparando…', async aviso => {
+        if(!confirm('Se copiarán a ' + OD.usuario() + ' (carpeta ' + OD.carpeta + ') el proyecto, las fotos, los documentos y los proyectos archivados, y este dispositivo pasará a sincronizar con OneDrive. ¿Seguir?')) return;
+        const faltan = await nubePasarAOneDrive(aviso);
+        alert('Hecho: este dispositivo ya sincroniza con OneDrive.' + (faltan.length ? '\n\nNo se pudieron copiar:\n· ' + faltan.join('\n· ') : '') + '\n\nEn los demás dispositivos: Ajustes → Sincronización → OneDrive → Entrar con Microsoft.');
+        closeModal();
+      }), 'red') : null) : null);
+
+  const cuerpo = el('div');
+  const barra = el('div', {class:'tabs'});
+  const ver = t => {
+    tipo = t; barra.innerHTML = ''; cuerpo.innerHTML = '';
+    [['onedrive', 'OneDrive'], ['github', 'GitHub (alternativa)']].forEach(([k, txt]) =>
+      barra.appendChild(el('button', {type:'button', class:'btn sm ' + (k === t ? 'red' : 'ghost'), onclick:() => ver(k)}, txt)));
+    cuerpo.appendChild(t === 'onedrive' ? pOD : pGH);
+  };
+  ver(tipo);
+  openModal('Sincronización', el('div', null, barra, cuerpo, info, estado), () => {
+    aplicar().then(ok => { if(ok){ closeModal(); if(GH.on) syncAhora(); else renderTopRight(); } });
+    return false;
+  }, null, 'Guardar y sincronizar');
+
+  async function aplicar(){
+    /* otro ID de app: MSAL se prepara al arrancar, así que hay que recargar */
+    const cid = inCid.value.trim(), tid = inTid.value.trim();
+    if(cid !== (LS.getItem('vs-od-client') || '') || tid !== (LS.getItem('vs-od-tenant') || '')){
+      cid ? LS.setItem('vs-od-client', cid) : LS.removeItem('vs-od-client');
+      tid ? LS.setItem('vs-od-tenant', tid) : LS.removeItem('vs-od-tenant');
+      if(tipo === 'onedrive') NUBE.tipo = 'onedrive';
+      OD.carpeta = inCarpeta.value;
+      alert('Se recarga la app para usar la nueva configuración de Microsoft.');
+      location.reload(); return false;
+    }
+    const antes = NUBE.tipo + '|' + ghDestino();
+    if(tipo === 'github'){
+      if(!(await ghGuardarConfig(cfgEscrita()))) return false;
+    } else {
+      OD.carpeta = inCarpeta.value;
+      if(!OD.listo() && !confirm('Aún no has entrado con tu cuenta de Microsoft: hasta entonces no se sincroniza. ¿Guardar igualmente?')) return false;
+    }
+    NUBE.tipo = tipo;
+    if(NUBE.tipo + '|' + ghDestino() !== antes) nubeReiniciarDestino();
+    else if(GH.on && ghStatus === 'off') setGhStatus(ghDirty ? 'dirty' : 'never');
+    return true;
+  }
 }
 /* ¿se llega al repositorio y es privado? (para no subir los datos de obra a uno público) */
 async function ghComprobarRepo(cfg){
   if(!cfg.token) return {error:'falta el token.'};
+  if(!cfg.repo) return {error:'falta el repositorio (usuario/repositorio).'};
   try{
     const r = await ghApi('', null, cfg);
     if(!r.ok) return {error:'GitHub ' + r.status + '. Revisa el token y el repositorio.'};
@@ -801,18 +1093,69 @@ async function ghComprobarRepo(cfg){
     return {privado:!!j.private};
   }catch(e){ return {error:e.message}; }
 }
-/* guarda la configuración. Si cambia el repositorio o la rama, lo sincronizado con el anterior
-   (SHA, revisión) no vale para el nuevo: se empieza como primera sincronización, que pregunta
-   antes de pisar nada. Un repositorio público pide confirmación. */
+/* guarda la configuración de GitHub. Un repositorio público pide confirmación. */
 async function ghGuardarConfig(cfg){
-  const cambiaDestino = cfg.repo !== GH.repo || cfg.branch !== GH.branch;
-  if(cfg.token && (cambiaDestino || cfg.token !== GH.token)){
+  if(cfg.token && (cfg.repo !== GH.repo || cfg.branch !== GH.branch || cfg.token !== GH.token)){
     const r = await ghComprobarRepo(cfg);
+    if(r.error && !confirm('No se pudo comprobar la conexión (' + r.error + ').\n\n¿Guardar igualmente?')) return false;
     if(!r.error && !r.privado && !confirm('El repositorio ' + cfg.repo + ' es PÚBLICO: los datos de obra, fotos y documentos quedarían a la vista de cualquiera.\n\n¿Guardar igualmente?')) return false;
   }
-  if(cambiaDestino){ clearTimeout(ghPushTimer); GH.sha = ''; GH.syncedRev = 0; GH.lastSync = 0; ghConflicto = false; }
   GH.token = cfg.token; GH.repo = cfg.repo; GH.branch = cfg.branch;
   return true;
+}
+/* GitHub → OneDrive en un paso: se baja lo último de GitHub, se traen a este dispositivo los documentos
+   y lo archivado, se cambia a OneDrive y se sube todo. El repositorio no se modifica. Devuelve lo que
+   no se pudo copiar. */
+async function nubePasarAOneDrive(aviso){
+  if(NUBE.tipo !== 'github' || !GH.on) throw new Error('primero conecta GitHub.');
+  if(!OD.listo()) throw new Error('primero entra con tu cuenta de Microsoft.');
+  aviso('Comprobando tu OneDrive…');
+  if(await NUBE_OD.existe('proyecto.json')) throw new Error('ya hay datos en la carpeta «' + OD.carpeta + '» de tu OneDrive. Elige otra carpeta (pestaña OneDrive) o vacía esa.');
+  aviso('Bajando lo último de GitHub…');
+  await syncPull(false);
+  if(ghConflicto || ghStatus === 'error' || ghStatus === 'offline') throw new Error('antes hay que dejar bien la sincronización con GitHub (' + (GH_ESTADO_TXT[ghStatus] || ghStatus) + ').');
+  if(ghDirty) await syncPush();
+  const faltan = [];
+  /* documentos de los proyectos abiertos: se traen a este dispositivo y suben con la primera sincronización */
+  const docs = [];
+  for(const p of state.proyectos) for(const d of (p.documentos || [])) if(d.archivo && d.archivo.hash) docs.push(d);
+  for(let i = 0; i < docs.length; i++){
+    aviso('Trayendo documentos de GitHub ' + (i + 1) + ' / ' + docs.length + '…');
+    try{ await docObtener(docs[i]); }catch(e){ faltan.push(docs[i].nombre + ' (' + e.message + ')'); }
+  }
+  /* proyectos archivados en el repositorio: el paquete, sus fotos y sus documentos */
+  const archs = [];
+  const enRepo = (state.archivados || []).filter(a => a.enRepo);
+  for(let i = 0; i < enRepo.length; i++){
+    aviso('Trayendo proyectos archivados ' + (i + 1) + ' / ' + enRepo.length + '…');
+    try{
+      const pq = await ghBajarArchivo(enRepo[i].id);
+      const blobs = {};
+      for(const d of (pq.proyecto.documentos || [])){
+        const a = d.archivo; if(!a || !a.hash || blobs[a.hash]) continue;
+        try{ blobs[a.hash] = {a, blob:await docObtener(d)}; }catch(e){ faltan.push(enRepo[i].nombre + ' · ' + d.nombre); }
+      }
+      archs.push({pq, blobs});
+    }catch(e){ faltan.push('archivado «' + enRepo[i].nombre + '» (' + e.message + ')'); }
+  }
+  /* a OneDrive */
+  NUBE.tipo = 'onedrive'; nubeReiniciarDestino(); ghSetDirty(true);
+  aviso('Subiendo el proyecto, las fotos y los documentos a OneDrive…');
+  await syncPush();
+  if(ghStatus !== 'ok') throw new Error('la subida a OneDrive no ha terminado bien (' + (GH_ESTADO_TXT[ghStatus] || ghStatus) + '). Este dispositivo ya está en OneDrive: pulsa ⟳ para reintentar.');
+  for(let i = 0; i < archs.length; i++){
+    aviso('Subiendo proyectos archivados ' + (i + 1) + ' / ' + archs.length + '…');
+    const {pq, blobs} = archs[i];
+    try{
+      for(const h in blobs){
+        const w = await NUBE_OD.escribir(docRuta(blobs[h].a), blobs[h].blob, {soloCrear:true});
+        if(w.ok || w.conflicto) marcarSubido(h);
+      }
+      await ghSubirFotos(pq);
+      await ghGuardarArchivo(pq);
+    }catch(e){ faltan.push('archivado «' + pq.proyecto.nombre + '» (' + e.message + ')'); }
+  }
+  return faltan;
 }
 
 /* ================= helpers de modelo ================= */
@@ -1255,11 +1598,16 @@ function renderTopRight(){
   if(typeof GH !== 'undefined' && GH.on){
     const m = {
       ok:['ok', 'Sincronizado'], dirty:['amb', 'Sin subir'], never:['amb', 'Sin subir'],
-      busy:['blu', 'Sincronizando…'], offline:['amb', 'Sin conexión'], error:['red', 'Error sync'], conflict:['red', 'Conflicto']
+      busy:['blu', 'Sincronizando…'], offline:['amb', 'Sin conexión'], error:['red', 'Error sync'], conflict:['red', 'Conflicto'],
+      login:['red', 'Entrar de nuevo']
     }[ghStatus] || ['gray', 'Sync'];
-    tr.appendChild(el('button', {class:'ghpill ' + m[0], title:'Sincronización con GitHub — pulsa para abrir', onclick:configSync},
+    tr.appendChild(el('button', {class:'ghpill ' + m[0], title:'Sincronización con ' + nubeNombre() + (nubeEsOD() && OD.usuario() ? ' (' + OD.usuario() + ')' : '') + ' — pulsa para abrir', onclick:configSync},
       el('span', {class:'d'}), el('span', null, m[1])));
     tr.appendChild(el('button', {class:'iconbtn', title:'Sincronizar ahora', onclick:syncAhora}, '⟳'));
+  } else if(typeof GH !== 'undefined'){
+    /* sin nube: los datos solo están en este navegador. Se ofrece conectar OneDrive */
+    tr.appendChild(el('button', {class:'ghpill', title:'Los datos están solo en este navegador. Pulsa para guardarlos en tu OneDrive', onclick:configSync},
+      el('span', {class:'d'}), el('span', null, 'Sin nube')));
   }
   /* Excel del proyecto activo (solo si está vinculado, aquí o en otro equipo) */
   if(typeof excelEstado !== 'undefined' && excelEstado.pid === state.proyectoActivo && excelEstado.estado !== 'off'){
@@ -1322,13 +1670,13 @@ function toggleMenu(){
   const m = el('div', {class:'menu', id:'gmenu'},
     el('button', {onclick:() => { closeMenu(); cambiarLogo(); }}, 'Cambiar logo…'),
     state.logo ? el('button', {onclick:() => { closeMenu(); state.logo = ''; save(); render(); }}, 'Quitar logo') : null,
-    el('button', {onclick:() => { closeMenu(); configSync(); }}, 'Sincronización (GitHub)…'),
+    el('button', {onclick:() => { closeMenu(); configSync(); }}, 'Sincronización (OneDrive)…'),
     modoActual() === 'seguimiento' ? el('button', {onclick:() => { closeMenu(); excelConfig(); }}, 'Sincronizar con Excel…') : null,
     el('button', {onclick:() => { closeMenu(); exportProyectoJSON(); }}, 'Exportar todo (.json)'),
     el('button', {onclick:() => { closeMenu(); document.getElementById('file-import').click(); }}, 'Importar (.json)'),
     el('button', {onclick:() => { closeMenu(); configPatrones(); }}, 'Patrones de detección'),
     el('button', {onclick:() => { closeMenu(); modoActual() === 'diseno' ? dzVaciarProyecto() : vaciarProyecto(); }}, 'Vaciar proyecto actual…'),
-    el('button', {onclick:() => { closeMenu(); if(confirm('Borra TODO (proyectos, elementos y modelo). ¿Seguro?')){ localStorage.removeItem(KEY); location.reload(); } }}, 'Reiniciar todo'),
+    el('button', {onclick:() => { closeMenu(); if(confirm('Borra TODO (proyectos, elementos y modelo). ¿Seguro?')){ LS.removeItem(KEY); location.reload(); } }}, 'Reiniciar todo'),
     el('div', {style:'color:var(--tx3);font-size:10.5px;padding:6px 10px 2px'}, '© 2026 Andoni Álvarez')
   );
   document.getElementById('subbar').appendChild(m);
@@ -1417,17 +1765,13 @@ function archNombreFichero(nombre){
   return 'Via-archivo_' + (n || 'proyecto') + '_' + new Date().toISOString().slice(0, 10) + '.json';
 }
 async function ghGuardarArchivo(pq){
-  const ruta = archRuta(pq.proyecto.id);
-  const chk = await ghApi('/contents/' + ruta + '?ref=' + encodeURIComponent(GH.branch) + '&t=' + Date.now());
-  const body = {message:'archivo ' + pq.proyecto.nombre, content:b64EncUtf8(JSON.stringify(pq)), branch:GH.branch};
-  if(chk.status === 200) body.sha = (await chk.json()).sha;
-  const put = await ghApi('/contents/' + ruta, {method:'PUT', body:JSON.stringify(body)});
-  if(!put.ok) throw new Error('GitHub ' + put.status + ' ' + (await put.text()).slice(0, 160));
+  const w = await nubeEscribir(archRuta(pq.proyecto.id), JSON.stringify(pq), {mensaje:'archivo ' + pq.proyecto.nombre});
+  if(!w.ok) throw new Error('la copia de ' + archRuta(pq.proyecto.id) + ' ha cambiado mientras se guardaba; vuelve a intentarlo');
 }
 async function ghBajarArchivo(id){
-  const r = await ghApi('/contents/' + archRuta(id) + '?ref=' + encodeURIComponent(GH.branch) + '&t=' + Date.now());
-  if(!r.ok) throw new Error(r.status === 404 ? 'no está en el repositorio (' + archRuta(id) + ')' : 'GitHub ' + r.status);
-  const pq = JSON.parse(b64DecUtf8(await ghContenidoB64(await r.json())));
+  const r = await nubeLeer(archRuta(id), 'texto');
+  if(!r) throw new Error('no está ' + nubeEnDonde() + ' (' + archRuta(id) + ')');
+  const pq = JSON.parse(r.contenido);
   await ghRehidratarFotos(pq);
   return pq;
 }
@@ -1439,7 +1783,7 @@ function archivarProyecto(id){
   const estado = el('div', {style:'margin-top:10px;font-size:12px;color:var(--tx2)'});
   openModal('Archivar proyecto', el('div', null,
     el('p', null, '«' + pr.nombre + '» (' + n + ' elementos' + (nd ? ', ' + nd + ' documentos' : '') + ') dejará de verse en la app y de ocupar sitio en la sincronización. Se recupera entero desde «Archivo», arriba.'),
-    el('p', null, GH.on ? 'Se guarda una copia completa en el repositorio de datos (' + GH.repo + ', carpeta archivo/).'
+    el('p', null, GH.on ? 'Se guarda una copia completa ' + nubeEnDonde() + ', carpeta archivo/.'
       : 'La sincronización no está configurada: la única copia será el archivo que se descarga ahora. Guárdalo en un sitio seguro.'),
     el('label', {style:'display:flex;gap:8px;align-items:center;margin-top:8px'}, chk,
       el('span', null, 'Descargar también una copia en este dispositivo (.json con fotos y documentos dentro)')),
@@ -1456,13 +1800,13 @@ async function archivarEjecutar(pr, descargarCopia, aviso){
   try{
     let enRepo = false, fichero = '', faltan = [];
     if(GH.on){
-      if(!navigator.onLine) throw new Error('no hay conexión, y hace falta para guardarlo en el repositorio.');
+      if(!navigator.onLine) throw new Error('no hay conexión, y hace falta para guardarlo en ' + nubeNombre() + '.');
       aviso('Subiendo documentos pendientes…');
       await ghSubirDocsPendientes();
       const pq = await archPaquete(pr, false);
       aviso('Subiendo fotos…');
       await ghSubirFotos(pq);
-      aviso('Guardando el proyecto en el repositorio…');
+      aviso('Guardando el proyecto en ' + nubeNombre() + '…');
       await ghGuardarArchivo(pq);
       enRepo = true;
     }
@@ -1486,7 +1830,7 @@ async function archivarEjecutar(pr, descargarCopia, aviso){
     if(state.proyectoActivo === pr.id) state.proyectoActivo = null;
     fechaVista = null;
     asegurarProyectoModo(); save(); render();
-    if(faltan.length) alert('Archivado. Estos documentos no se pudieron meter en la copia descargada' + (enRepo ? ' (siguen en el repositorio)' : '') + ':\n· ' + faltan.join('\n· '));
+    if(faltan.length) alert('Archivado. Estos documentos no se pudieron meter en la copia descargada' + (enRepo ? ' (siguen en ' + nubeNombre() + ')' : '') + ':\n· ' + faltan.join('\n· '));
     return true;
   }catch(e){
     aviso('');
@@ -1507,7 +1851,7 @@ async function archRestaurar(pq){
     catch(e){ const d = (pr.documentos || []).find(x => x.archivo && x.archivo.hash === h); fallos.push((d ? d.nombre : h) + ' (' + (e && e.message || e) + ')'); }
   }
   if(fallos.length && !confirm('No se han podido guardar en este dispositivo ' + fallos.length + ' documento(s):\n· ' + fallos.join('\n· ')
-      + '\n\n¿Recuperar el proyecto igualmente? Esos documentos no se podrán abrir aquí' + (GH.on ? ' salvo que estén en el repositorio' : '')
+      + '\n\n¿Recuperar el proyecto igualmente? Esos documentos no se podrán abrir aquí' + (GH.on ? ' salvo que estén en ' + nubeNombre() : '')
       + '. La copia archivada se conserva en la lista «Archivo».')) return false;
   const m = pq.modelo || {};
   (m.campos || []).forEach(c => { if(!state.campos.some(x => x.id === c.id)) state.campos.push(c); });
@@ -1546,8 +1890,8 @@ function verArchivados(){
   });
   const recuperar = a => {
     if(!a.enRepo){ alert('De «' + a.nombre + '» solo hay copia en el archivo descargado' + (a.fichero ? ' (' + a.fichero + ')' : '') + '. Elígelo a continuación.'); inp.click(); return; }
-    if(!GH.on){ alert('La copia de «' + a.nombre + '» está en el repositorio de datos: configura la sincronización (Ajustes → Sincronización) o recupéralo desde un .json descargado.'); return; }
-    ocupado('Bajando «' + a.nombre + '» del repositorio…', async () => { if(await archRestaurar(await ghBajarArchivo(a.id))) closeModal(); });
+    if(!GH.on){ alert('La copia de «' + a.nombre + '» está en la nube: configura la sincronización (Ajustes → Sincronización) o recupéralo desde un .json descargado.'); return; }
+    ocupado('Bajando «' + a.nombre + '» de ' + nubeNombre() + '…', async () => { if(await archRestaurar(await ghBajarArchivo(a.id))) closeModal(); });
   };
   const bajar = a => ocupado('Preparando la copia de «' + a.nombre + '»…', async () => {
     const pq = await ghBajarArchivo(a.id);
@@ -1556,7 +1900,7 @@ function verArchivados(){
     if(pq.faltan.length) alert('Documentos que no se pudieron meter en la copia:\n· ' + pq.faltan.join('\n· '));
   });
   const quitar = a => {
-    if(!confirm('¿Quitar «' + a.nombre + '» de esta lista?\n\n' + (a.enRepo ? 'La copia del repositorio (' + archRuta(a.id) + ') no se borra.' : 'Solo quedará el archivo descargado.'))) return;
+    if(!confirm('¿Quitar «' + a.nombre + '» de esta lista?\n\n' + (a.enRepo ? 'La copia de la nube (' + archRuta(a.id) + ') no se borra.' : 'Solo quedará el archivo descargado.'))) return;
     state.archivados = (state.archivados || []).filter(x => x.id !== a.id); save(); render(); verArchivados();
   };
   const body = el('div', null,
@@ -1571,7 +1915,7 @@ function verArchivados(){
         el('button', {class:'btn sm ghost danger', title:'Quitar de la lista', onclick:() => quitar(a)}, '✕')),
       el('div', {style:'font-size:12px;color:var(--tx3);margin-top:3px'},
         (a.elementos || 0) + ' elementos · finalizado ' + fechaCorta(a.finalizado) + ' · archivado ' + fechaCorta(a.archivado) + ' · ' +
-        (a.enRepo ? 'copia en el repositorio' : 'solo en el archivo descargado' + (a.fichero ? ' (' + a.fichero + ')' : ''))))),
+        (a.enRepo ? 'copia en la nube' : 'solo en el archivo descargado' + (a.fichero ? ' (' + a.fichero + ')' : ''))))),
     el('div', {style:'margin-top:12px;padding-top:10px;border-top:1px solid var(--line)'},
       el('button', {class:'btn sm', onclick:() => inp.click()}, 'Recuperar desde un archivo .json…'), inp, estado));
   openModal('Proyectos archivados', body, null);
@@ -7918,7 +8262,7 @@ function btnFiltros(base, tiposPresentes){
    (como las capas de un CAD). Los Filtros se aplican además por encima. Qué capas están encendidas
    es de cada equipo (localStorage), no se sincroniza. */
 const CAPAS_KEY = 'via-capas-on';
-let capasOn = (() => { try { return JSON.parse(localStorage.getItem(CAPAS_KEY) || '{}') || {}; } catch(e){ return {}; } })();
+let capasOn = (() => { try { return JSON.parse(LS.getItem(CAPAS_KEY) || '{}') || {}; } catch(e){ return {}; } })();
 function capasProy(){ const pr = proyActivo(); return (pr && pr.capas) || []; }
 function capasActivas(){
   const pr = proyActivo(); if(!pr) return [];
@@ -7930,7 +8274,7 @@ function capaEncender(id, on){
   const s = new Set(capasOn[pr.id] || []);
   if(on) s.add(id); else s.delete(id);
   capasOn[pr.id] = [...s];
-  try { localStorage.setItem(CAPAS_KEY, JSON.stringify(capasOn)); } catch(e){ /* sin almacenamiento: dura la sesión */ }
+  try { LS.setItem(CAPAS_KEY, JSON.stringify(capasOn)); } catch(e){ /* sin almacenamiento: dura la sesión */ }
 }
 const CAPA_OPS = [['es', 'es'], ['noEs', 'no es'], ['contiene', 'contiene'], ['noContiene', 'no contiene'], ['vacio', 'está vacío'], ['noVacio', 'no está vacío']];
 function condCapa(k, e){
@@ -8345,7 +8689,7 @@ let _docsDb = null;
 function docsDb(){
   if(!_docsDb) _docsDb = new Promise((res, rej) => {
     if(typeof indexedDB === 'undefined'){ rej(new Error('este navegador no permite guardar archivos')); return; }
-    const rq = indexedDB.open('via-documentos', 1);
+    const rq = indexedDB.open('via-od-documentos', 1);
     rq.onupgradeneeded = () => rq.result.createObjectStore('archivos');
     rq.onsuccess = () => res(rq.result);
     rq.onerror = () => rej(rq.error);
@@ -8366,10 +8710,10 @@ async function hashArchivo(buf){
 }
 const blobB64 = blob => new Promise((res, rej) => { const r = new FileReader(); r.onload = () => res(String(r.result).replace(/^data:[^,]*,/, '')); r.onerror = () => rej(r.error); r.readAsDataURL(blob); });
 function b64Blob(b64, mime){ const bin = atob(b64), u = new Uint8Array(bin.length); for(let i = 0; i < bin.length; i++) u[i] = bin.charCodeAt(i); return new Blob([u], {type:mime || 'application/octet-stream'}); }
-/* --- en el repositorio de datos --- */
-const docsSubidosKey = () => 'vs-gh-docs:' + GH.repo + '@' + GH.branch;
-function docsSubidos(){ try{ return new Set(JSON.parse(localStorage.getItem(docsSubidosKey()) || '[]')); }catch(e){ return new Set(); } }
-function marcarSubido(hash){ const s = docsSubidos(); if(s.has(hash)) return; s.add(hash); try{ localStorage.setItem(docsSubidosKey(), JSON.stringify([...s])); }catch(e){} }
+/* --- en la nube (OneDrive o, como alternativa, GitHub) --- */
+const docsSubidosKey = () => 'vs-gh-docs:' + ghDestino();
+function docsSubidos(){ try{ return new Set(JSON.parse(LS.getItem(docsSubidosKey()) || '[]')); }catch(e){ return new Set(); } }
+function marcarSubido(hash){ const s = docsSubidos(); if(s.has(hash)) return; s.add(hash); try{ LS.setItem(docsSubidosKey(), JSON.stringify([...s])); }catch(e){} }
 /* sube los archivos que estén en este navegador y aún no en el repositorio (antes que proyecto.json,
    para que otro dispositivo nunca vea una ficha cuyo archivo no esté arriba). Un fallo no corta la
    sincronización del resto: el documento queda pendiente y se reintenta en la siguiente. */
@@ -8382,13 +8726,12 @@ async function ghSubirDocsPendientes(){
     try{ blob = await docLeerLocal(a.hash); }catch(e){}
     if(!blob) continue;   /* subido desde otro dispositivo: ya está arriba */
     try{
-      const chk = await ghApi('/contents/' + docRuta(a) + '?ref=' + encodeURIComponent(GH.branch));
-      if(chk.status !== 200){
-        const put = await ghApi('/contents/' + docRuta(a), {method:'PUT', body:JSON.stringify({message:'documento ' + (d.nombre || a.nombre), content:await blobB64(blob), branch:GH.branch})});
-        if(!put.ok && put.status !== 422) throw new Error('GitHub ' + put.status);
+      if(!(await nubeExiste(docRuta(a)))){
+        const w = await nubeEscribir(docRuta(a), blob, {soloCrear:true, mensaje:'documento ' + (d.nombre || a.nombre)});
+        if(!w.ok && !w.conflicto) throw new Error(nubeNombre());
       }
       marcarSubido(a.hash);
-    }catch(e){ console.warn('documento sin subir:', d.nombre, e); }
+    }catch(e){ if(e && e.login) throw e; console.warn('documento sin subir:', d.nombre, e); }
   }
 }
 /* el archivo de un documento: de este navegador o, si no está, del repositorio */
@@ -8398,9 +8741,9 @@ async function docObtener(d){
   try{ blob = await docLeerLocal(a.hash); }catch(e){}
   if(blob) return blob;
   if(!GH.on) throw new Error('el archivo no está en este dispositivo y la sincronización no está configurada (Ajustes → Sincronización).');
-  const r = await ghApi('/contents/' + docRuta(a) + '?ref=' + encodeURIComponent(GH.branch));
-  if(!r.ok) throw new Error(r.status === 404 ? 'el archivo aún no está en el repositorio (se subirá cuando sincronice el dispositivo donde se adjuntó).' : 'GitHub ' + r.status);
-  blob = b64Blob(String(await ghContenidoB64(await r.json())).replace(/\s/g, ''), a.mime);
+  const r = await nubeLeer(docRuta(a), 'blob', a.mime);
+  if(!r) throw new Error('el archivo aún no está ' + nubeEnDonde() + ' (se subirá cuando sincronice el dispositivo donde se adjuntó).');
+  blob = /** @type {Blob} */ (r.contenido);
   try{ await docGuardarLocal(a.hash, blob); }catch(e){}
   marcarSubido(a.hash);
   return blob;
@@ -9945,14 +10288,14 @@ const EXCEL_POLL_MS = 5000;
 const excelPaginaLocal = () => location.protocol === 'file:';
 /* Opera trae el selector de archivos, pero niega siempre el permiso de escritura sin preguntar */
 const excelNavegadorSinPermiso = () => /\bOPR\/|Opera/.test(navigator.userAgent || '');
-const EXCEL_URL_WEB = 'https://andonialvarez.github.io/seguimiento_app/';
+const EXCEL_URL_WEB = 'https://andonialvarez.github.io/seguimiento_app/onedrive/';
 const excelSoportado = () => typeof window.showOpenFilePicker === 'function' && typeof window.showSaveFilePicker === 'function';
 /* --- almacén del vínculo (IndexedDB, por dispositivo) --- */
 let _excelDb = null;
 function excelDb(){
   if(!_excelDb) _excelDb = new Promise((res, rej) => {
     if(typeof indexedDB === 'undefined'){ rej(new Error('este navegador no permite guardar el vínculo')); return; }
-    const rq = indexedDB.open('via-excel', 1);
+    const rq = indexedDB.open('via-od-excel', 1);
     rq.onupgradeneeded = () => rq.result.createObjectStore('vinculos');
     rq.onsuccess = () => res(rq.result);
     rq.onerror = () => rej(rq.error);
@@ -10348,12 +10691,12 @@ async function excelConfig(){
   const pie = [];
   if(excelPaginaLocal()){
     body.appendChild(el('p', {style:'margin-top:0'}, 'La app está abierta como archivo del ordenador (' + location.href.slice(0, 60) + '…). Así Chrome y Edge no dejan dar permiso de escritura a un Excel, y la sincronización no puede funcionar.'));
-    body.appendChild(el('p', null, 'Ábrela desde la web: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Con la sincronización de GitHub tiene los mismos datos. El vínculo con el Excel se hace una vez allí.'));
+    body.appendChild(el('p', null, 'Ábrela desde la web: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Con la sincronización (OneDrive) tiene los mismos datos. El vínculo con el Excel se hace una vez allí.'));
     openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar(); return;
   }
   if(excelNavegadorSinPermiso()){
     body.appendChild(el('p', {style:'margin-top:0'}, 'Opera no deja dar permiso de escritura a un Excel (dice que no sin preguntar), así que la sincronización no puede funcionar aquí.'));
-    body.appendChild(el('p', null, 'Usa Edge o Chrome en el PC: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Pon allí el token de GitHub y vincula el Excel una vez. En Opera puedes seguir trabajando como siempre: los cambios llegan al Excel a través de GitHub cuando la app esté abierta en Edge o Chrome.'));
+    body.appendChild(el('p', null, 'Usa Edge o Chrome en el PC: ', el('a', {href:EXCEL_URL_WEB, target:'_blank', rel:'noopener'}, EXCEL_URL_WEB), '. Entra allí con tu cuenta (Ajustes → Sincronización) y vincula el Excel una vez. En Opera puedes seguir trabajando como siempre: los cambios llegan al Excel a través de la nube cuando la app esté abierta en Edge o Chrome.'));
     openModal('Sincronizar con Excel · ' + pr.nombre, body, null, null, 'Cerrar'); modalSoloCerrar(); return;
   }
   if(!excelSoportado()){
@@ -10472,7 +10815,12 @@ load();
 ultimoSnap = JSON.stringify(state);
 persist(ultimoSnap);
 setView('resumen');
-if(GH.on){ setGhStatus(ghDirty ? 'dirty' : (GH.syncedRev ? 'ok' : 'never')); syncPull(true); }
-window.addEventListener('online', () => { if(!GH.on) return; if(ghConflicto){ setGhStatus('conflict'); return; } setGhStatus('dirty'); if(ghDirty) syncPush(); else syncPull(true); });
+/* la sesión de Microsoft se prepara antes de sincronizar (y recoge la vuelta del inicio de sesión) */
+OD.iniciar().catch(e => console.warn('OneDrive:', e)).then(() => {
+  if(GH.on){ setGhStatus(ghDirty ? 'dirty' : (GH.syncedRev ? 'ok' : 'never')); syncPull(true); }
+  else renderTopRight();
+  if(LS.getItem('vs-od-abrir-ajustes')){ LS.removeItem('vs-od-abrir-ajustes'); if(!modalEl) configSync(); }
+});
+window.addEventListener('online', () => { if(!GH.on) return; if(ghConflicto){ setGhStatus('conflict'); return; } if(ghStatus === 'login') return; setGhStatus('dirty'); if(ghDirty) syncPush(); else syncPull(true); });
 window.addEventListener('offline', () => { if(GH.on) setGhStatus('offline'); });
 excelArrancar();
