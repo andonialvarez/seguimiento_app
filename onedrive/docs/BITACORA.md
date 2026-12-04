@@ -39,6 +39,7 @@ Carpeta `onedrive/` del repositorio, publicada en `andonialvarez.github.io/segui
 - **Independiente de la versión anterior:** usa almacenamiento propio en el navegador (claves `od:…` y bases `via-od-…`), así que se pueden abrir las dos en el mismo navegador sin que se pisen.
 - **Sin nube a la vista:** si no hay sincronización configurada, la barra superior muestra «Sin nube» y lleva a configurarla.
 - **Textos** que decían «repositorio» o «token de GitHub» dicen ahora dónde están los datos (OneDrive o GitHub).
+- **Documentación:** `INSTRUCCIONES.md` (IT, responsable y usuarios), `SOLICITUD_IT.md` (petición lista para enviar a IT) y una copia actualizada de la presentación de la memoria intermedia, «Vía · Memoria intermedia — actualización 4-dic-2026». La copia cambia novedades, objetivos, planificación, seguimiento, riesgos y próximos pasos; la del 16-nov se conserva sin cambios.
 
 **Prueba**
 - Comprobación de tipos (`tsc --noEmit`): los mismos avisos que la versión anterior (tipos de ExcelJS y de APIs del navegador sin declarar) y ninguno nuevo.
